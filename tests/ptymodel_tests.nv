@@ -1,8 +1,6 @@
 // ptymodel_tests.nv — the three ways a child can end, and the one
 // number a shell folds them into.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: pty-nv.<module>.<fn>`.
 //
 // NO PROCESS IS STARTED IN THIS FILE.  `PtyExit` is a value, which is
 // the package's load-bearing decision, and the whole point of a value

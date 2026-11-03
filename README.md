@@ -13,12 +13,6 @@ status, and the wait that a program with many pseudoterminals runs. It
 is built on [termios-nv](https://novo-lang.org/packages/termios-nv) for
 the terminal attributes and the window size.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What it is
 
 Anything written to the master arrives as the child's input; anything
@@ -117,14 +111,6 @@ fn main() [io]
                 Ok(_)  => println("done")
                 Err(e) => println(e.message())
 ```
-
-This program is marked `ignore` because it needs the bodies this
-release does not have: running it reaches a `todo()` and panics.
-
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: pty-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
 
 ## What the package contains
 
@@ -314,6 +300,7 @@ novo test --isolate tests/ptymodel_tests.nv   #  7 tests: the values and the thr
 novo test --isolate tests/ptyopen_tests.nv    # 10 tests: the spawn request
 novo test --isolate tests/ptypoll_tests.nv    #  9 tests: the set and the readiness answer
 novo test --isolate tests/ptyhost_tests.nv    # 14 tests: the pair, the child and the signals
+novo test --isolate tests/pty_nv_edge_tests.nv # 26 tests: the edges above, over pairs this suite opens and closes itself
 ```
 
 The behaviour asserted comes from POSIX for `posix_openpt` and
@@ -332,28 +319,6 @@ that the argument list is not re-split, that `$TERM` is set by the
 spawner, and that a login shell's first argument carries a leading
 dash. `ptyhost_tests.nv` is the half that opens a pair and starts a
 child.
-
-The tests compile today and fail at run, each on the
-`not implemented: pty-nv.<module>.<fn>` panic that is its body. That is
-the expected state of an interface release. They turn green one at a
-time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `ptymodel.PTY_SIGHUP`, `.PTY_SIGINT`, `.PTY_SIGQUIT`, `.PTY_SIGKILL`, `.PTY_SIGTERM`, `.PTY_SIGCONT`, `.PTY_SIGTSTP`, `.PTY_SIGWINCH` | yes (they are constants) |
-| `ptymodel.shell_status`, `.exit_is_final`, `.default_spawn_size`, and `PtyError`'s `message` | no |
-| `ptyopen.open_pair`, `.spawn`, `.spawn_on`, `.close_session` | no |
-| `ptyopen.spawn_request`, `.with_size`, `.with_env`, `.with_term`, `.with_cwd`, `.with_attrs`, `.without_parent_env` | no |
-| `ptyopen.default_shell`, `.login_argv`, `.environment_of` | no |
-| `ptyio.read`, `.write`, `.write_all`, `.set_nonblocking`, `.is_nonblocking` | no |
-| `ptyio.resize`, `.size_of`, `.slave_attrs`, `.set_slave_attrs` | no |
-| `ptyio.master_terminal`, `.slave_terminal`, `.master_fd`, `.slave_fd`, `.slave_name`, `.close_master`, `.close_slave` | no |
-| `ptychild.try_wait`, `.wait`, `.is_running`, `.signal`, `.signal_group`, `.hangup`, `.terminate` | no |
-| `ptychild.pid_of`, `.pgid_of`, `.foreground_group` | no |
-| `ptypoll.poll_set`, `.with_extra`, `.set_len`, `.drop_at`, `.master_at`, `.wait_ready` | no |
-| `ptypoll.is_readable`, `.is_hungup`, `.anything_ready` | no |
 
 ## Licence
 

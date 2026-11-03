@@ -1,7 +1,6 @@
 // ptypoll_tests.nv — the set with no ceiling, and the hangup that is
 // not a read.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`.
 //
 // THE SET AND THE ANSWER ARE BOTH `[]`, so the two bugs this module
 // exists to prevent are assertable with no pty anywhere: a set that

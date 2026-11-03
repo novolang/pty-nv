@@ -1,7 +1,5 @@
 // ptyopen.nv — a pty pair, and a child started on the slave.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // WHAT A SPAWN HAS TO GET RIGHT, in the order the child notices:
 //
 //   1. The size is baked in BEFORE the exec, so the child's first
@@ -24,9 +22,558 @@
 //
 // All four are in `spawn`, and none of them is a caller's to remember.
 
+use ptychild
+use ptyio
 use ptymodel
+// The selective import is load-bearing: a struct declared in one module
+// cannot be built with a QUALIFIED literal from another, so
+// `ptymodel.PtyPair { … }` below would be a parse error.  `ini-nv`
+// carries the same note for the same reason.
+use ptymodel.{ PtyChild, PtyEnvVar, PtyMaster, PtyPair, PtySession, PtySlave, PtySpawn }
 use tioattrs
 use tiosize
+
+// ── The platform, and the private helpers ────────────────────────────
+
+// The libc entry points the open, the fork and the exec are built
+// from.
+//
+// `posix_openpt` gives a master and `ptsname` names the slave, which is
+// then an ordinary `open` — that pair of calls is what "open a pty"
+// means on Linux, and it is two descriptors, which is why this package
+// closes two.  `fork`, `setsid`, `ioctl` and `dup2` are the child half.
+// `pipe2` with close-on-exec is the one-way channel the exec's failure
+// comes back on, and it says nothing at all when the exec succeeds,
+// because the kernel closes it at the exec.  `strdup` is how a `[Str]`
+// becomes the `char**` an exec reads.
+//
+// Each declares `[ffi]` and every call below discharges it, which is
+// what keeps this module's public rows at the `[io]` its prose
+// describes.
+@ffi(library = "c", symbol = "posix_openpt")
+fn c_posix_openpt(flags: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "grantpt")
+fn c_grantpt(fd: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "unlockpt")
+fn c_unlockpt(fd: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "ptsname")
+fn c_ptsname(fd: i32) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "open")
+fn c_open(path: Str, flags: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "close")
+fn c_close(fd: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "fork")
+fn c_fork() -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "setsid")
+fn c_setsid() -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "ioctl")
+fn c_ioctl(fd: i32, request: i64, arg: Int) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "dup2")
+fn c_dup2(old: i32, new: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "signal")
+fn c_signal(signo: i32, handler: Int) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "execvpe")
+fn c_execvpe(file: Str, argv: Int, envp: Int) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "chdir")
+fn c_chdir(dir: Str) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "pipe2")
+fn c_pipe2(fds: Int, flags: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "read")
+fn c_read(fd: i32, buf: Int, n: Int) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "write")
+fn c_write(fd: i32, buf: Int, n: Int) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "strdup")
+fn c_strdup(s: Str) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "waitpid")
+fn c_waitpid(pid: i32, status: Int, options: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "_exit")
+fn c_underscore_exit(code: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "__errno_location")
+fn c_errno_location() -> Int [io, ffi]
+
+// cov: skip — every caller of this one is a refusal or a line of
+// the child's half of the fork, and neither runs on a machine whose
+// calls succeed; the refusals are marked one by one below.
+fn errno_now() -> Int [io]
+    var e = 0
+    unsafe_discharge [ffi]
+        e = ptr.read_i32(c_errno_location())
+    e
+
+// The flags the pair is opened with.
+//
+// `O_RDWR` because a pty is read and written.  `O_NOCTTY` because the
+// master and the slave are this process's tools until the fork and
+// have no business becoming its controlling terminal — the child takes
+// the slave as its own terminal deliberately, a step later.
+let o_rdwr   = 2
+let o_noctty = 256
+
+// `pipe2`'s close-on-exec bit, which is the whole mechanism of the
+// handshake: the kernel closes the write end at a successful exec, so
+// the parent's read answering zero IS the success.
+let o_cloexec = 524288
+
+// `TIOCSCTTY`: the ioctl that makes a terminal the controlling one for
+// the calling session, which the child does after its `setsid`.
+let tiocsctty = 0x540E
+
+// `SIG_DFL`, and the two signals there is no disposition to reset.
+let sig_dfl = 0
+let sigkill = 9
+let sigstop = 19
+// High enough for every signal Linux defines; the loop in the child
+// skips the two that refuse a handler.
+let last_signal = 64
+
+// Four bytes: one errno, written by the child when the exec refuses.
+let handshake_bytes = 4
+
+// The one errno a read is retried rather than reported for.
+let eintr = 4
+
+// The `$TERM` a request starts with.
+//
+// A default and not an inheritance, for the reason in `PtySpawn.term`,
+// and deliberately the one every terminal emulator understands rather
+// than whatever the process that spawned this one happened to have.
+let default_term = "xterm-256color"
+
+// The variable `PtySpawn.term` decides, named once because three
+// places have to agree about which one it is: the inheritance filter,
+// the request's own list, and the value written last.
+let term_name = "TERM"
+
+// An fd closed, and a refusal ignored.
+//
+// Every close in this module is bookkeeping rather than an operation:
+// there is nothing a caller could do about a close that refused, and
+// the alternative — an error out of a cleanup path — would replace the
+// failure the caller is actually trying to hear about.
+fn close_fd(fd: Int) [io]
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_close(fd as i32)
+    let _ = rc
+
+// Both ends of a pair that was handed over and is not coming back.
+//
+// Every failure between the fork and a session runs this: the pair was
+// consumed, so a refused spawn that left two descriptors open would
+// leak one per attempt.
+fn tear_down(p: ptymodel.PtyPair) -> Int [io]
+    close_fd(p.master.fd)
+    close_fd(p.slave.fd)
+    0
+
+// A `[Str]` as the `char**` an exec reads: one `strdup` per entry and
+// a null terminator.
+//
+// `strdup` and not the string's own address: the strings cross into
+// `execvpe` as C strings, and a copy each is the honest way to say so.
+// Nothing frees the array, and nothing should — it is handed to a call
+// that either replaces the process or fails, and a failed exec ends in
+// `_exit`.
+fn char_star(items: [Str]) -> Int [io]
+    let n = list.len(items)
+    let arr = ptr.alloc(8 * (n + 1))
+    for i in 0..n
+        var copy = 0
+        unsafe_discharge [ffi]
+            copy = c_strdup(items[i])
+        ptr.write_word(arr + i * 8, copy)
+    ptr.write_word(arr + n * 8, 0)
+    arr
+
+// The environment list as a `char**`, one `NAME=value` per entry.
+//
+// A LIST even when it is empty, never a null pointer: `execvpe` reads
+// a null `envp` as "inherit this process's environment", which is the
+// opposite of what a request with `inherit_env` false asks for.
+fn envp_of(vars: [ptymodel.PtyEnvVar]) -> Int [io]
+    char_star(list.map(vars, v => v.name + "=" + v.value))
+
+// The last component of a path: `/bin/bash` to `bash`.
+//
+// What a login shell is named in `argv[0]`, and the name an exec looks
+// up when the path carries the dash.  A path with a trailing slash has
+// no last component, so the path is left alone rather than answered
+// with an empty name.
+fn base_name(path: Str) -> Str
+    let parts = str.split(path, "/")
+    let n = list.len(parts)
+    if n > 0
+        let last = parts[n - 1]
+        if str.len(last) > 0
+            last
+        else
+            path
+    // cov: skip — `str.split` answers at least one part whatever the
+    // path is, the empty one included, so the list above is never
+    // empty and this arm cannot be the one that answers; it stays
+    // because the accessor before it would index an empty list
+    // without it.
+    else
+        path
+
+// The name an exec is given for an `argv[0]` that may carry the login
+// dash: `-bash` runs `bash`, and `-/bin/bash` runs `/bin/bash`.
+//
+// One leading dash and no more, because that is the convention's whole
+// spelling.  The argv the program itself sees keeps the dash — it is
+// what the program reads to learn it is a login shell — and only the
+// lookup name loses it.
+// cov: skip — only `child_run` asks, and it asks in the forked
+// child, whose counters the exec replaces; see the marker there.
+fn lookup_name(argv0: Str) -> Str
+    if str.starts_with(argv0, "-")
+        str.slice(argv0, 1, str.len(argv0))
+    else
+        argv0
+
+// The child's report to the parent that the exec refused: the errno
+// over the close-on-exec pipe, and `_exit(127)`.
+//
+// Never returns.  The 127 is the conventional exit a failed exec ends
+// with; the pipe is what makes the errno visible, and it is written
+// before any wait, so the parent's two answers never race.
+// cov: skip — runs only in the forked child, on the way to `_exit`,
+// and what it writes is the errno the parent reads off the pipe.
+fn child_fail(err_fd: Int, why: Int) -> Int [io]
+    let slot = ptr.alloc(4)
+    ptr.write_i32(slot, why)
+    var wrote = 0
+    unsafe_discharge [ffi]
+        wrote = c_write(err_fd as i32, slot, handshake_bytes)
+    let _ = wrote
+    ptr.free(slot)
+    unsafe_discharge [ffi]
+        c_underscore_exit(127)
+
+// Everything the child does between the fork and the exec, in the order
+// the four rules at the top of this file put it.  Never returns: the
+// success is the exec, and every failure ends in `_exit`.
+// cov: skip — the child's half of the fork: every line here runs
+// between `fork` and the `execvpe` below, in a process whose address
+// space the exec replaces before any counter could be written and
+// which `_exit` leaves without a flush on the refusal path.  The
+// parent's half of the same fork is covered, and the child's half is
+// exercised by every spawn in the suite — the report is what cannot
+// be had.
+fn child_run(slave_fd: Int, master_fd: Int, err_fd: Int, read_end: Int, req: ptymodel.PtySpawn,
+             argv: Int, envp: Int) -> Int [io]
+    // The parent's end of the handshake goes first: a child still
+    // holding it would keep the parent's read from answering zero at
+    // the exec, and the parent would sit there until the child exited.
+    close_fd(read_end)
+
+    // 1. A session of its own, so the slave may become its controlling
+    //    terminal and so the process group a signal goes to is the
+    //    child's own rather than whatever group the parent was in.
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_setsid()
+    let _ = rc
+
+    // 2. The slave IS the terminal.  Without this the kernel raises no
+    //    SIGINT on Ctrl-C and job control does not work, and what a
+    //    user reports is "Ctrl-C does nothing in this pane".
+    unsafe_discharge [ffi]
+        rc = c_ioctl(slave_fd as i32, tiocsctty, 0)
+    let _ = rc
+
+    // 3. SIG_IGN survives fork AND exec, which is the rule a whole
+    //    suite can miss: a daemon that ignores SIGHUP would hand every
+    //    pane a shell that ignores it too, and the pane would never
+    //    close.  SIGKILL and SIGSTOP have no disposition to reset.
+    var sig = 1
+    while sig <= last_signal
+        if sig != sigkill and sig != sigstop
+            unsafe_discharge [ffi]
+                rc = c_signal(sig as i32, sig_dfl) as i32
+        sig = sig + 1
+
+    // 4. The slave becomes all three standard descriptors and both of
+    //    the parent's descriptors go: the child holds the slave and
+    //    never the master.
+    //
+    //    The `> 2` guard is not tidiness.  A descriptor is closed only
+    //    when it is not one of the three just replaced: a parent that
+    //    had closed its own fd 0 could have the master land there, and
+    //    the close after the `dup2` would take the child's stdin with
+    //    it.
+    unsafe_discharge [ffi]
+        rc = c_dup2(slave_fd as i32, 0)
+    unsafe_discharge [ffi]
+        rc = c_dup2(slave_fd as i32, 1)
+    unsafe_discharge [ffi]
+        rc = c_dup2(slave_fd as i32, 2)
+    if slave_fd > 2
+        close_fd(slave_fd)
+    if master_fd > 2
+        close_fd(master_fd)
+
+    // 5. Where the caller said to start, if they said.  A directory
+    //    that cannot be entered is reported like any other refusal to
+    //    start the child as asked, with the errno that says which it
+    //    was.
+    let where = req.cwd ?? ""
+    if str.len(where) > 0
+        var moved = 0
+        unsafe_discharge [ffi]
+            moved = c_chdir(where)
+        if moved != 0
+            child_fail(err_fd, errno_now())
+
+    // 6. The exec.  `execvpe` and not `execvp`: the point of the
+    //    request is the environment, and the plain one would throw
+    //    this list away and inherit the parent's instead.
+    var failed = 0
+    unsafe_discharge [ffi]
+        failed = c_execvpe(lookup_name(req.argv[0]), argv, envp)
+    let _ = failed
+    // Nothing below runs: a returning `execvpe` is a refusal, and its
+    // errno is the answer the parent is waiting for.
+    child_fail(err_fd, errno_now())
+
+// A close-on-exec pipe: the parent's read end and the child's write
+// end, which the kernel closes at the child's exec.
+//
+// The two descriptors come back through an allocation because `pipe2`
+// fills an `int[2]`; it is freed as soon as they have been read out,
+// on both paths.
+// cov: skip — `pipe2` refuses for a full descriptor table and for a
+// kernel out of memory, and a suite cannot put the machine in either
+// state without wrecking the run it is measuring.
+fn make_pipe() -> Result<Int, ptymodel.PtyError> [io]
+    let fds = ptr.alloc(8)
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_pipe2(fds, o_cloexec)
+    if rc != 0
+        let failure = errno_now()
+        ptr.free(fds)
+        Err(ptymodel.PtySpawnFailed(failure))
+    else
+        Ok(fds)
+
+// What the child's end of the handshake wrote, or zero for the exec
+// that closed it.
+//
+// Zero is the success answer and it is the kernel's.  An interrupted
+// read is retried — the same answer the rest of the package gives —
+// because a signal arriving between the fork and the exec is not the
+// child's answer.
+fn await_exec(read_end: Int) -> Int [io]
+    let slot = ptr.alloc(handshake_bytes)
+    var got = -1
+    var again = true
+    while again
+        unsafe_discharge [ffi]
+            got = c_read(read_end as i32, slot, handshake_bytes)
+        again = got < 0 and errno_now() == eintr
+    var why = 0
+    if got > 0
+        why = ptr.read_i32(slot)
+    ptr.free(slot)
+    why
+
+// A child that is exiting reaped, so a refused exec leaves no zombie.
+//
+// The status is not read: the answer the caller gets is the errno off
+// the handshake, which is the more useful of the two.
+fn reap_now(pid: Int) [io]
+    let slot = ptr.alloc(4)
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_waitpid(pid as i32, slot, 0)
+    let _ = rc
+    ptr.free(slot)
+
+// The master, and the two calls that must succeed on it before
+// anything can be opened on it.
+//
+// `grantpt` sets the slave's ownership and mode and `unlockpt` clears
+// the lock; both refuse on a system whose `/dev/pts` is not mounted,
+// which is what a minimal container looks like, and the refusal's
+// errno is what makes that diagnosable.  A master that fails either is
+// closed on the way out: the caller gets an error and not a descriptor
+// it cannot do anything with.
+// cov: skip — the three refusals in this function are the calls that
+// do not fail on a machine with `/dev/pts` mounted: `posix_openpt`,
+// `grantpt` and `unlockpt`.  The container those arms are written
+// for is the one this suite cannot be run in, so they are the shape
+// of the refusal rather than a state to reach.
+fn open_master() -> Result<Int, ptymodel.PtyError> [io]
+    var m = -1
+    unsafe_discharge [ffi]
+        m = c_posix_openpt(o_rdwr + o_noctty)
+    if m < 0
+        return Err(ptymodel.PtyOpenFailed(errno_now()))
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_grantpt(m)
+    if rc != 0
+        let failure = errno_now()
+        close_fd(m)
+        return Err(ptymodel.PtyOpenFailed(failure))
+    unsafe_discharge [ffi]
+        rc = c_unlockpt(m)
+    if rc != 0
+        let failure = errno_now()
+        close_fd(m)
+        return Err(ptymodel.PtyOpenFailed(failure))
+    Ok(m)
+
+// The slave, opened by the name the master answers with.
+//
+// An ordinary `open` on `/dev/pts/N` rather than an `openpty`-style
+// call, which is why the pair carries the name at all.  A refusal here
+// leaves the master to the caller, and `open_pair` closes it.
+// cov: skip — both refusals belong to the mount: `ptsname` answers
+// nothing for a master that could not be made, and the `open` of the
+// slave's name fails where `/dev/pts` is not there, and this machine
+// has it.
+fn open_slave(master: Int) -> Result<ptymodel.PtySlave, ptymodel.PtyError> [io]
+    var name_at = 0
+    unsafe_discharge [ffi]
+        name_at = c_ptsname(master)
+    if name_at == 0
+        return Err(ptymodel.PtyOpenFailed(errno_now()))
+    let name = ptr.read_str(name_at)
+    var s = -1
+    unsafe_discharge [ffi]
+        s = c_open(name, o_rdwr + o_noctty)
+    if s < 0
+        return Err(ptymodel.PtyOpenFailed(errno_now()))
+    Ok(PtySlave { fd: s, name: name })
+
+// The slave's shape, applied before anything is started on it: the
+// attributes the caller asked for and the size the request carries.
+//
+// Both before the fork, which is the point: turning echo off after a
+// child has started leaves a window in which a password is echoed, and
+// a full-screen program that had to be resized after starting draws
+// one frame at the wrong geometry.
+//
+// The pair is NOT closed on a failure here — the caller owns it until
+// the fork — so `spawn_on` tears it down.
+fn prepare_slave(pair: ptymodel.PtyPair, req: ptymodel.PtySpawn) -> ?ptymodel.PtyError [io]
+    match req.attrs
+        Some(a) =>
+            match ptyio.set_slave_attrs(pair.slave, a)
+                Some(e) => Some(e)
+                None    => ptyio.resize(pair.master, req.size)
+        None    =>
+            ptyio.resize(pair.master, req.size)
+
+// A variable list with one name set: replaced where it is already
+// there, appended when it is not.
+//
+// Replace-by-name rather than append-anyway matters because the result
+// is what the child's `getenv` reads: a list carrying `TERM=xterm`
+// twice is a child that reads one of the two, and "which one" is the
+// sort of question a multiplexer should never have to have an answer
+// for.
+fn put_var(vars: [ptymodel.PtyEnvVar], name: Str, value: Str) -> [ptymodel.PtyEnvVar]
+    var out: [ptymodel.PtyEnvVar] = []
+    var replaced = false
+    for v in vars
+        if v.name == name
+            out = list.concat(out, [PtyEnvVar { name: name, value: value }])
+            replaced = true
+        else
+            out = list.concat(out, [v])
+    if replaced
+        out
+    else
+        list.concat(out, [PtyEnvVar { name: name, value: value }])
+
+// The fork, the handshake, and the parent's half of both.
+//
+// Split out of `spawn_on` because the statement after the child's
+// branch is reached by the parent alone: `child_run` leaves through
+// the exec or through `_exit`, and never returns here.
+// cov: skip — the two refusals here are the pipe and the fork: a
+// `pipe2` that needs a descriptor the table has not got, and a
+// `fork` that a machine out of processes refuses.  The suite's own
+// children are the proof that neither happened.  The child's branch
+// below has a marker of its own.
+fn spawn_forked(pair: ptymodel.PtyPair, req: ptymodel.PtySpawn, argv: Int,
+                envp: Int) -> Result<ptymodel.PtySession, ptymodel.PtyError> [io]
+    match make_pipe()
+        Err(e)  =>
+            let _ = tear_down(pair)
+            Err(e)
+        Ok(fds) =>
+            let read_end = ptr.read_i32(fds)
+            let write_end = ptr.read_i32(fds + 4)
+            ptr.free(fds)
+
+            var pid = 0
+            unsafe_discharge [ffi]
+                pid = c_fork()
+
+            if pid == 0
+                // cov: skip — the child's first instruction after
+                // the fork; see the marker on `child_run`.
+                // The child.  Nothing after this line runs there.
+                child_run(pair.slave.fd, pair.master.fd, write_end,
+                          read_end, req, argv, envp)
+
+            // The parent's write end goes at once, so that the read
+            // below answers zero exactly when the child's copy is
+            // closed — by a successful exec, or by `_exit`.
+            close_fd(write_end)
+
+            // cov: skip — `fork` failing is not arrangeable from a test: it
+            // needs the process table exhausted, which a suite must not do
+            // to the machine it shares
+            if pid < 0
+                let failure = errno_now()
+                close_fd(read_end)
+                let _ = tear_down(pair)
+                Err(ptymodel.PtySpawnFailed(failure))
+            else
+                let why = await_exec(read_end)
+                close_fd(read_end)
+                if why > 0
+                    // The exec refused: the child is on its way out
+                    // with `_exit(127)`, and the reap keeps it from
+                    // being a zombie.  `why` is the errno the exec
+                    // left, which is what tells "there is no such
+                    // program" from "the program ran and exited 127".
+                    reap_now(pid)
+                    let _ = tear_down(pair)
+                    Err(ptymodel.PtyExecFailed(req.argv[0], why))
+                else
+                    // The slave is the child's now.  This close is
+                    // what makes the master answer EOF when the child
+                    // exits, and a parent that kept its copy would
+                    // wait for that EOF forever.
+                    ptyio.close_slave(pair.slave)
+                    Ok(PtySession {
+                        master: PtyMaster { fd: pair.master.fd },
+                        child: PtyChild { pid: pid, pgid: pid } })
 
 // Open a pty pair at a size, with no child on it yet.
 //
@@ -42,8 +589,32 @@ use tiosize
 // fn open() -> Result<PtyPair, PtyError> [io]
 //     ptyopen.open_pair(tiosize.win_size(24, 80))
 // ```
+// cov: skip — every refusal in this function is one of the calls it
+// makes refusing: `open_master`, `open_slave` and the `resize` that
+// sets the size before anything runs, each of them marked where it
+// is made.  Half a pair has to be given up somewhere, and this is
+// where.
 pub fn open_pair(size: tiosize.TioWinSize) -> Result<ptymodel.PtyPair, ptymodel.PtyError> [io]
-    todo("pty-nv.ptyopen.open_pair")
+    let m = open_master()!
+    match open_slave(m)
+        Err(e)    =>
+            // Half a pair is not a pair: the master goes with
+            // the failure rather than staying open with no
+            // slave to talk to.
+            close_fd(m)
+            Err(e)
+        Ok(slave) =>
+            let pair = PtyPair {
+                master: PtyMaster { fd: m },
+                slave: slave }
+            // The size is set here and not by the caller, so
+            // a pair and everything started on it agree about
+            // the geometry from the first frame.
+            match ptyio.resize(pair.master, size)
+                Some(e) =>
+                    let _ = tear_down(pair)
+                    Err(e)
+                None    => Ok(pair)
 
 // A spawn request for a program, with the defaults: the current
 // environment inherited, a sensible `TERM`, 24 x 80, the kernel's
@@ -56,7 +627,18 @@ pub fn open_pair(size: tiosize.TioWinSize) -> Result<ptymodel.PtyPair, ptymodel.
 //     ptyopen.spawn_request([ptyopen.default_shell()])
 // ```
 pub fn spawn_request(argv: [Str]) -> ptymodel.PtySpawn []
-    todo("pty-nv.ptyopen.spawn_request")
+    PtySpawn {
+        // Kept as the caller wrote it.  Nothing here splits, quotes or
+        // joins: argv is a list because a command string would have to
+        // be parsed, and the parse is where the space in a path
+        // becomes two arguments.
+        argv: argv,
+        env: [],
+        size: ptymodel.default_spawn_size(),
+        attrs: None,
+        term: default_term,
+        cwd: None,
+        inherit_env: true }
 
 // The same request at a different size.
 //
@@ -68,7 +650,9 @@ pub fn spawn_request(argv: [Str]) -> ptymodel.PtySpawn []
 //     ptyopen.with_size(r, tiosize.win_size(50, 200))
 // ```
 pub fn with_size(req: ptymodel.PtySpawn, size: tiosize.TioWinSize) -> ptymodel.PtySpawn []
-    todo("pty-nv.ptyopen.with_size")
+    PtySpawn {
+        argv: req.argv, env: req.env, size: size, attrs: req.attrs,
+        term: req.term, cwd: req.cwd, inherit_env: req.inherit_env }
 
 // The same request with one more environment variable.
 //
@@ -79,7 +663,14 @@ pub fn with_size(req: ptymodel.PtySpawn, size: tiosize.TioWinSize) -> ptymodel.P
 //     ptyopen.with_env(r, "NOVOMUX", "1")
 // ```
 pub fn with_env(req: ptymodel.PtySpawn, name: Str, value: Str) -> ptymodel.PtySpawn []
-    todo("pty-nv.ptyopen.with_env")
+    // Accumulated and not replaced — two calls set two variables — and
+    // resolved by name against the inherited set only when
+    // `environment_of` builds the child's actual environment.
+    let added = PtyEnvVar { name: name, value: value }
+    PtySpawn {
+        argv: req.argv, env: list.concat(req.env, [added]), size: req.size,
+        attrs: req.attrs, term: req.term, cwd: req.cwd,
+        inherit_env: req.inherit_env }
 
 // The same request with a different `$TERM`.
 //
@@ -95,7 +686,9 @@ pub fn with_env(req: ptymodel.PtySpawn, name: Str, value: Str) -> ptymodel.PtySp
 //     ptyopen.with_term(r, "xterm-256color")
 // ```
 pub fn with_term(req: ptymodel.PtySpawn, term: Str) -> ptymodel.PtySpawn []
-    todo("pty-nv.ptyopen.with_term")
+    PtySpawn {
+        argv: req.argv, env: req.env, size: req.size, attrs: req.attrs,
+        term: term, cwd: req.cwd, inherit_env: req.inherit_env }
 
 // The same request starting somewhere else.
 //
@@ -106,7 +699,9 @@ pub fn with_term(req: ptymodel.PtySpawn, term: Str) -> ptymodel.PtySpawn []
 //     ptyopen.with_cwd(r, "/home")
 // ```
 pub fn with_cwd(req: ptymodel.PtySpawn, dir: Str) -> ptymodel.PtySpawn []
-    todo("pty-nv.ptyopen.with_cwd")
+    PtySpawn {
+        argv: req.argv, env: req.env, size: req.size, attrs: req.attrs,
+        term: req.term, cwd: Some(dir), inherit_env: req.inherit_env }
 
 // The same request with the slave's attributes chosen rather than left
 // to the kernel.
@@ -123,7 +718,9 @@ pub fn with_cwd(req: ptymodel.PtySpawn, dir: Str) -> ptymodel.PtySpawn []
 //     ptyopen.with_attrs(r, a)
 // ```
 pub fn with_attrs(req: ptymodel.PtySpawn, a: tioattrs.TioAttrs) -> ptymodel.PtySpawn []
-    todo("pty-nv.ptyopen.with_attrs")
+    PtySpawn {
+        argv: req.argv, env: req.env, size: req.size, attrs: Some(a),
+        term: req.term, cwd: req.cwd, inherit_env: req.inherit_env }
 
 // The same request with the parent's environment NOT inherited, so
 // `env` is the whole of what the child gets.
@@ -135,7 +732,9 @@ pub fn with_attrs(req: ptymodel.PtySpawn, a: tioattrs.TioAttrs) -> ptymodel.PtyS
 //     ptyopen.without_parent_env(r)
 // ```
 pub fn without_parent_env(req: ptymodel.PtySpawn) -> ptymodel.PtySpawn []
-    todo("pty-nv.ptyopen.without_parent_env")
+    PtySpawn {
+        argv: req.argv, env: req.env, size: req.size, attrs: req.attrs,
+        term: req.term, cwd: req.cwd, inherit_env: false }
 
 // `$SHELL`, or `/bin/sh` when it is unset or empty.
 //
@@ -149,7 +748,14 @@ pub fn without_parent_env(req: ptymodel.PtySpawn) -> ptymodel.PtySpawn []
 //     ptyopen.default_shell()
 // ```
 pub fn default_shell() -> Str [io]
-    todo("pty-nv.ptyopen.default_shell")
+    let chosen = env.get("SHELL") ?? ""
+    // Empty counts as unset: a login session that exported `SHELL=` is
+    // a session that chose nothing, and starting a program whose name
+    // is the empty string is worse than starting `/bin/sh`.
+    if str.len(chosen) > 0
+        chosen
+    else
+        "/bin/sh"
 
 // The argv that starts a shell as a LOGIN shell: `argv[0]` with a
 // leading `-`.
@@ -166,7 +772,10 @@ pub fn default_shell() -> Str [io]
 //     ptyopen.login_argv(ptyopen.default_shell())
 // ```
 pub fn login_argv(shell: Str) -> [Str] []
-    todo("pty-nv.ptyopen.login_argv")
+    // The dash goes on the NAME and not on the path — `-bash`, not
+    // `-/bin/bash` — because that is the spelling the convention has
+    // and what a shell checks is the first byte of its argv[0].
+    ["-" + base_name(shell)]
 
 // The environment the child would actually get, resolved.
 //
@@ -182,7 +791,35 @@ pub fn login_argv(shell: Str) -> [Str] []
 //     ptyopen.environment_of(r)
 // ```
 pub fn environment_of(req: ptymodel.PtySpawn) -> [ptymodel.PtyEnvVar] [io]
-    todo("pty-nv.ptyopen.environment_of")
+    var out: [ptymodel.PtyEnvVar] = []
+    if req.inherit_env
+        // This process's own variables, minus `$TERM`.  The exclusion
+        // is the whole point of `PtySpawn.term`: an inherited `TERM`
+        // describes the terminal that launched this process, and the
+        // child is talking to whoever reads the master instead.
+        let inherited = env.vars()
+        for pair in inherited
+            let name = pair.0
+            if name != term_name
+                let value = pair.1
+                out = list.concat(out, [PtyEnvVar { name: name, value: value }])
+
+    // The request's own variables, each replacing an inherited one of
+    // the same name.
+    var named_term = false
+    for v in req.env
+        if v.name == term_name
+            named_term = true
+        out = put_var(out, v.name, v.value)
+
+    // And `$TERM` last, unless the caller set it by name — a caller
+    // who reached for `with_env` rather than `with_term` has said
+    // something more specific, and it is not this function's business
+    // to overrule it.
+    if named_term
+        out
+    else
+        put_var(out, term_name, req.term)
 
 // ── Starting a child ───────────────────────────────────────────────
 
@@ -198,7 +835,11 @@ pub fn environment_of(req: ptymodel.PtySpawn) -> [ptymodel.PtyEnvVar] [io]
 //     ptyopen.spawn(ptyopen.spawn_request([ptyopen.default_shell()]))
 // ```
 pub fn spawn(req: ptymodel.PtySpawn) -> Result<ptymodel.PtySession, ptymodel.PtyError> [io]
-    todo("pty-nv.ptyopen.spawn")
+    // The size the pair is opened at comes off the request, so a
+    // caller who said 50 x 200 gets a slave that was 50 x 200 before
+    // the child's first instruction ran.
+    let p = open_pair(req.size)!
+    spawn_on(p, req)
 
 // Start a child on a pair the caller already opened.
 //
@@ -213,7 +854,17 @@ pub fn spawn(req: ptymodel.PtySpawn) -> Result<ptymodel.PtySession, ptymodel.Pty
 // ```
 pub fn spawn_on(pair: ptymodel.PtyPair,
                 req: ptymodel.PtySpawn) -> Result<ptymodel.PtySession, ptymodel.PtyError> [io]
-    todo("pty-nv.ptyopen.spawn_on")
+    // The slave's shape first, then the exec.  Nothing has been
+    // forked yet, so a refusal here costs callers nothing but the pair
+    // they handed over.
+    match prepare_slave(pair, req)
+        Some(e) =>
+            let _ = tear_down(pair)
+            Err(e)
+        None    =>
+            let argv = char_star(req.argv)
+            let envp = envp_of(environment_of(req))
+            spawn_forked(pair, req, argv, envp)
 
 // Close the master and hang up the child, in that order.
 //
@@ -232,4 +883,11 @@ pub fn spawn_on(pair: ptymodel.PtyPair,
 //     ptyopen.close_session(s)
 // ```
 pub fn close_session(s: ptymodel.PtySession) -> ?ptymodel.PtyError [io]
-    todo("pty-nv.ptyopen.close_session")
+    // The master first, and then the hangup.  A program reading the
+    // terminal gets EOF from the close, which is how most of them
+    // learn to exit; the SIGHUP is for the ones that do not, and the
+    // two are in this order because a program that is handling the
+    // hangup should not also be racing a descriptor that is still
+    // live.
+    ptyio.close_master(s.master)
+    ptychild.hangup(s.child)

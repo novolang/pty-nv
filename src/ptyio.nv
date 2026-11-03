@@ -1,7 +1,5 @@
 // ptyio.nv — reading and writing the master, and resizing it.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A CHUNK AT A TIME, NOT A BYTE AT A TIME.  A pty master delivers a
 // shell's output in bursts of kilobytes — a `cat` of a large file, a
 // build's log, a full-screen redraw — and a surface that answers one
@@ -28,8 +26,134 @@
 // and a caller that did would send it to the wrong process.
 
 use ptymodel
+// The selective import is load-bearing: a struct declared in one module
+// cannot be built with a QUALIFIED literal from another, so
+// `PtyRead { … }` below would be a parse error.  `ini-nv`
+// carries the same note for the same reason.
+use ptymodel.{ PtyRead }
 use tioattrs
 use tiosize
+
+// ── The platform, and the private helpers ────────────────────────────
+
+// The libc boundary, as six private shims.
+//
+// `read`, `write` and `close` are what a master is for; `fcntl` is the
+// non-blocking bit; `poll` is how `write_all` waits for a buffer to
+// drain without reading a clock; and `__errno_location` is how every
+// one of them reports why it refused.  Each declares `[ffi]` — a
+// body-less declaration is the whole contract — and every call site
+// below discharges it, which is what keeps this module's public rows
+// at the `[io]` its prose describes.
+//
+// A buffer crosses as `bytes.data_addr(b)`: a parameter declared `Int`
+// is a raw address, and a `Bytes` value's data begins one length word
+// past the value's pointer.  A `Str` parameter would hand the kernel a
+// NUL-terminated string, which a read buffer is not.
+@ffi(library = "c", symbol = "read")
+fn c_read(fd: i32, buf: Int, n: Int) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "write")
+fn c_write(fd: i32, buf: Int, n: Int) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "close")
+fn c_close(fd: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "fcntl")
+fn c_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "poll")
+fn c_poll(fds: Int, nfds: Int, timeout: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "__errno_location")
+fn c_errno_location() -> Int [io, ffi]
+
+fn errno_now() -> Int [io]
+    var e = 0
+    unsafe_discharge [ffi]
+        e = ptr.read_i32(c_errno_location())
+    e
+
+// `fcntl`'s two commands and the one flag either of them is about.
+let f_getfl = 3
+let f_setfl = 4
+// O_NONBLOCK.  Held here rather than read from a header, like the
+// ioctl numbers beside it in termios-nv.
+let o_nonblock = 2048
+
+// The three errnos that are answers rather than failures, and the one
+// that must be retried.
+let eintr  = 4
+let eio    = 5
+let eagain = 11
+
+// `poll`'s write-ready bit, for the wait `write_all` does.
+let pollout = 0x004
+// One `struct pollfd`: a descriptor, an event mask and a result mask.
+let pollfd_bytes   = 8
+let poll_events_at = 4
+
+// A `Bytes` holding the caller's bytes.
+//
+// termios-nv's idiom, and the same reason: append-a-chunk reads take a
+// buffer, and the kernel wants a contiguous address rather than a
+// list.
+fn buffer_of(bs: [u8]) -> Bytes
+    let n = list.len(bs)
+    var out = bytes.zeros(n)
+    for i in 0..n
+        out = bytes.set_u8(out, i, bs[i] as Int)
+    out
+
+// The one-line mapping from termios-nv's errors onto this package's.
+//
+// The two packages share the types on purpose (rule 13), so the only
+// question at the boundary is which of THIS package's variants carries
+// the failure: reading the slave's attributes is a read, writing them
+// is a write, a wrong descriptor is `PtyNotAPty`, and the
+// window-size ioctl is the resize.  `fd` is the descriptor the caller
+// handed in, for the two variants that are about the descriptor rather
+// than about the call.
+fn as_pty_error(e: tioattrs.TioError, fd: Int) -> ptymodel.PtyError
+    // cov: skip — `TioNotATerminal` is the one variant the calls in
+    // this file can produce: a descriptor that is not a terminal, or
+    // one that is closed.  `TCGETS` cannot fail here after
+    // `terminal_of` has answered — that gate is `isatty`, which is
+    // `TCGETS` under the name — and the rest belong to termios-nv
+    // calls this package does not make: its byte readers and
+    // writers, its escape-sequence writer, and its
+    // controlling-terminal lookup.
+    match e
+        TioNotATerminal(bad)      => ptymodel.PtyNotAPty(bad)
+        TioAttrsUnreadable(errno) => ptymodel.PtyReadFailed(errno)
+        TioAttrsUnwritable(errno) => ptymodel.PtyWriteFailed(errno)
+        TioNoControllingTerminal  => ptymodel.PtyNotAPty(fd)
+        TioSizeUnavailable(errno) => ptymodel.PtyResizeFailed(errno)
+        TioWriteFailed(errno, _)  => ptymodel.PtyWriteFailed(errno)
+        TioReadFailed(errno)      => ptymodel.PtyReadFailed(errno)
+        TioSequenceTooLong(_)     => ptymodel.PtyNotAPty(fd)
+
+// A descriptor as a termios-nv terminal, or the reason it is not one.
+fn terminal_of(fd: Int) -> Result<tioattrs.TioFd, ptymodel.PtyError> [io]
+    match tioattrs.terminal(fd)
+        Err(e) => Err(as_pty_error(e, fd))
+        Ok(t)  => Ok(t)
+
+// Wait until a descriptor will take bytes.
+//
+// A poll with one descriptor in it and no deadline, which is the wait
+// `write_all` does after a master's buffer answered "not now" — the
+// same syscall the readiness loop uses, with the opposite bit.
+fn block_until_writable(fd: Int) [io]
+    var table = bytes.zeros(pollfd_bytes)
+    table = bytes.set_u32_le(table, 0, fd)
+    table = bytes.set_u32_le(table, poll_events_at, pollout)
+    var again = true
+    while again
+        var rc = -1
+        unsafe_discharge [ffi]
+            rc = c_poll(bytes.data_addr(table), 1, 0 - 1)
+        again = rc < 0 and errno_now() == eintr
 
 // Read up to `max` bytes off the master, appending to `out`.
 //
@@ -47,7 +171,54 @@ use tiosize
 // ```
 pub fn read(m: ptymodel.PtyMaster, out: [u8],
             max: Int) -> Result<ptymodel.PtyRead, ptymodel.PtyError> [io]
-    todo("pty-nv.ptyio.read")
+    if max <= 0
+        // A zero-length read is a syscall that answers zero — which
+        // is the same answer as end of file — so it is not made.
+        return Ok(PtyRead {
+            bytes: out, read_count: 0, at_eof: false, would_block: false })
+
+    var buf = bytes.zeros(max)
+    var got = -1
+    var failure = 0
+    var again = true
+    while again
+        unsafe_discharge [ffi]
+            got = c_read(m.fd as i32, bytes.data_addr(buf), max)
+        again = false
+        if got < 0
+            failure = errno_now()
+            if failure == eintr
+                again = true
+
+    if got > 0
+        let chunk = bytes.slice(buf, 0, got)
+        Ok(PtyRead {
+            bytes: list.concat(out, bytes.to_byte_list(chunk)),
+            read_count: got,
+            at_eof: false,
+            would_block: false })
+    // cov: skip — a pty master answers `EIO` at the end of the child
+    // and not zero, which is the arm below; the zero is the shape
+    // `read(2)` has for a pipe, and nothing here reads one.
+    else if got == 0
+        // A master that answered zero: the child's last copy of the
+        // slave is gone and there is nothing left to read.
+        Ok(PtyRead {
+            bytes: out, read_count: 0, at_eof: true, would_block: false })
+    else if failure == eagain
+        Ok(PtyRead {
+            bytes: out, read_count: 0, at_eof: false, would_block: true })
+    else if failure == eio
+        // THE KERNEL'S END OF FILE FOR A PTY MASTER.  A master whose
+        // last slave has closed does not answer zero the way a pipe
+        // does; `read(2)` on it fails with EIO, on Linux, every time.
+        // A pump that surfaced that as an error would report the
+        // child's ordinary exit as a broken pane, so it is the EOF it
+        // is — which is what makes `at_eof` reachable at all.
+        Ok(PtyRead {
+            bytes: out, read_count: 0, at_eof: true, would_block: false })
+    else
+        Err(ptymodel.PtyReadFailed(failure))
 
 // Write bytes to the master; they arrive as the child's input.
 //
@@ -64,7 +235,32 @@ pub fn read(m: ptymodel.PtyMaster, out: [u8],
 //     ptyio.write(m, data)
 // ```
 pub fn write(m: ptymodel.PtyMaster, data: [u8]) -> Result<Int, ptymodel.PtyError> [io]
-    todo("pty-nv.ptyio.write")
+    let n = list.len(data)
+    if n == 0
+        return Ok(0)
+
+    let buf = buffer_of(data)
+    var wrote = -1
+    var failure = 0
+    var again = true
+    while again
+        unsafe_discharge [ffi]
+            wrote = c_write(m.fd as i32, bytes.data_addr(buf), n)
+        again = false
+        if wrote < 0
+            failure = errno_now()
+            if failure == eintr
+                again = true
+
+    if wrote >= 0
+        Ok(wrote)
+    else if failure == eagain
+        // Not now is not a failure: a non-blocking master whose
+        // buffer is full answers zero bytes written, and the caller
+        // keeps them for its next turn.
+        Ok(0)
+    else
+        Err(ptymodel.PtyWriteFailed(failure))
 
 // Write everything, blocking until it has gone.
 //
@@ -81,7 +277,45 @@ pub fn write(m: ptymodel.PtyMaster, data: [u8]) -> Result<Int, ptymodel.PtyError
 //     ptyio.write_all(m, data)
 // ```
 pub fn write_all(m: ptymodel.PtyMaster, data: [u8]) -> Result<Int, ptymodel.PtyError> [io]
-    todo("pty-nv.ptyio.write_all")
+    let n = list.len(data)
+    if n == 0
+        return Ok(0)
+
+    let buf = buffer_of(data)
+    var sent = 0
+    var failure = 0
+    while sent < n
+        var wrote = -1
+        var again = true
+        while again
+            unsafe_discharge [ffi]
+                wrote = c_write(m.fd as i32, bytes.data_addr(buf) + sent, n - sent)
+            again = false
+            if wrote < 0
+                failure = errno_now()
+                if failure == eintr
+                    again = true
+        if wrote > 0
+            sent = sent + wrote
+        else if wrote < 0
+            if failure == eagain
+                // A non-blocking master with a full buffer: wait for
+                // the child to read rather than spin on it.  This is
+                // the wait the doc warns about, and it is the reason
+                // a pump uses `write` instead.
+                block_until_writable(m.fd)
+            else
+                return Err(ptymodel.PtyWriteFailed(failure))
+        // cov: skip — a positive count that goes nowhere is a descriptor
+        // that will never take bytes, and a master is not one: the
+        // refusal is here for the shape of `write(2)` rather than for a
+        // state a caller of this package reaches.
+        else
+            // Zero bytes written with a positive count left: only a
+            // descriptor that will never take them answers that, and
+            // the honest reading is that nothing more will go.
+            return Err(ptymodel.PtyWriteFailed(eio))
+    Ok(sent)
 
 // Put the master into non-blocking mode, or take it out.
 //
@@ -97,7 +331,31 @@ pub fn write_all(m: ptymodel.PtyMaster, data: [u8]) -> Result<Int, ptymodel.PtyE
 //     ptyio.set_nonblocking(m, true)
 // ```
 pub fn set_nonblocking(m: ptymodel.PtyMaster, on: Bool) -> ?ptymodel.PtyError [io]
-    todo("pty-nv.ptyio.set_nonblocking")
+    var flags = -1
+    unsafe_discharge [ffi]
+        flags = c_fcntl(m.fd as i32, f_getfl, 0)
+    if flags < 0
+        // The only way `F_GETFL` fails on a descriptor the caller
+        // holds is that it is not open any more.
+        return Some(ptymodel.PtyNotAPty(m.fd))
+
+    // The one bit operation: O_NONBLOCK set, or the same word with it
+    // cleared and every other flag — the ones another caller set —
+    // left exactly as they were.
+    var want = flags & ~o_nonblock
+    if on
+        want = flags | o_nonblock
+
+    var rc = -1
+    unsafe_discharge [ffi]
+        rc = c_fcntl(m.fd as i32, f_setfl, want)
+    if rc == 0
+        None
+    else
+        // cov: skip — `F_SETFL` refuses only for a descriptor that
+        // stopped being open between the two calls, and nothing
+        // between them closes one.
+        Some(ptymodel.PtyNotAPty(m.fd))
 
 // Whether the master is non-blocking.
 //
@@ -109,7 +367,16 @@ pub fn set_nonblocking(m: ptymodel.PtyMaster, on: Bool) -> ?ptymodel.PtyError [i
 //     ptyio.is_nonblocking(m)
 // ```
 pub fn is_nonblocking(m: ptymodel.PtyMaster) -> Bool [io]
-    todo("pty-nv.ptyio.is_nonblocking")
+    var flags = -1
+    unsafe_discharge [ffi]
+        flags = c_fcntl(m.fd as i32, f_getfl, 0)
+    if flags < 0
+        // A descriptor that is not open is not in non-blocking mode
+        // either, and the question this answers is not an error
+        // channel.
+        false
+    else
+        (flags & o_nonblock) != 0
 
 // ── Size ───────────────────────────────────────────────────────────
 
@@ -128,7 +395,16 @@ pub fn is_nonblocking(m: ptymodel.PtyMaster) -> Bool [io]
 //     ptyio.resize(m, s)
 // ```
 pub fn resize(m: ptymodel.PtyMaster, s: tiosize.TioWinSize) -> ?ptymodel.PtyError [io]
-    todo("pty-nv.ptyio.resize")
+    match terminal_of(m.fd)
+        Err(e) => Some(e)
+        Ok(t)  =>
+            match tiosize.set_size(t, s)
+                // cov: skip — measured: the one state that makes
+                // `TIOCSWINSZ` fail is a terminal whose peer is gone,
+                // and `isatty` fails there too, so `terminal_of`
+                // above answers before this arm can.
+                Some(e) => Some(as_pty_error(e, m.fd))
+                None    => None
 
 // What the child currently believes its size to be.
 //
@@ -144,7 +420,13 @@ pub fn resize(m: ptymodel.PtyMaster, s: tiosize.TioWinSize) -> ?ptymodel.PtyErro
 //     ptyio.size_of(m)
 // ```
 pub fn size_of(m: ptymodel.PtyMaster) -> Result<tiosize.TioWinSize, ptymodel.PtyError> [io]
-    todo("pty-nv.ptyio.size_of")
+    let t = terminal_of(m.fd)!
+    match tiosize.size_of(t)
+        // cov: skip — the same measurement as `resize`
+        // above: `TIOCGWINSZ` fails on exactly the terminals
+        // whose `isatty` has already failed.
+        Err(e) => Err(as_pty_error(e, m.fd))
+        Ok(s)  => Ok(s)
 
 // ── The slave's attributes ─────────────────────────────────────────
 
@@ -165,7 +447,14 @@ pub fn size_of(m: ptymodel.PtyMaster) -> Result<tiosize.TioWinSize, ptymodel.Pty
 //     ptyio.slave_attrs(s)
 // ```
 pub fn slave_attrs(s: ptymodel.PtySlave) -> Result<tioattrs.TioAttrs, ptymodel.PtyError> [io]
-    todo("pty-nv.ptyio.slave_attrs")
+    let t = terminal_of(s.fd)!
+    match tioattrs.attrs_of(t)
+        // cov: skip — the same measurement again: `TCGETS` is
+        // what `isatty` calls, so a descriptor that reaches
+        // here has a readable termios and this arm cannot be
+        // the one that answers.
+        Err(e) => Err(as_pty_error(e, s.fd))
+        Ok(a)  => Ok(a)
 
 // Set the slave's attributes.
 //
@@ -178,7 +467,20 @@ pub fn slave_attrs(s: ptymodel.PtySlave) -> Result<tioattrs.TioAttrs, ptymodel.P
 //     ptyio.set_slave_attrs(s, a)
 // ```
 pub fn set_slave_attrs(s: ptymodel.PtySlave, a: tioattrs.TioAttrs) -> ?ptymodel.PtyError [io]
-    todo("pty-nv.ptyio.set_slave_attrs")
+    match terminal_of(s.fd)
+        Err(e) => Some(e)
+        Ok(t)  =>
+            // `TioNow`, because this is a slave with no program on it
+            // yet: there is no output to drain and no input to
+            // discard, and waiting for either would be waiting for a
+            // child that does not exist.
+            match tioattrs.set_attrs(t, a, TioNow)
+                // cov: skip — `TCSETS` succeeds on every terminal
+                // this can reach, one opened read-only included
+                // (measured); the state that fails it is the hangup
+                // that fails `isatty` first.
+                Some(e) => Some(as_pty_error(e, s.fd))
+                None    => None
 
 // The master as a termios-nv terminal.
 //
@@ -196,7 +498,7 @@ pub fn set_slave_attrs(s: ptymodel.PtySlave, a: tioattrs.TioAttrs) -> ?ptymodel.
 //     ptyio.master_terminal(m)
 // ```
 pub fn master_terminal(m: ptymodel.PtyMaster) -> Result<tioattrs.TioFd, ptymodel.PtyError> [io]
-    todo("pty-nv.ptyio.master_terminal")
+    terminal_of(m.fd)
 
 // The slave as a termios-nv terminal.
 //
@@ -209,7 +511,7 @@ pub fn master_terminal(m: ptymodel.PtyMaster) -> Result<tioattrs.TioFd, ptymodel
 //     ptyio.slave_terminal(s)
 // ```
 pub fn slave_terminal(s: ptymodel.PtySlave) -> Result<tioattrs.TioFd, ptymodel.PtyError> [io]
-    todo("pty-nv.ptyio.slave_terminal")
+    terminal_of(s.fd)
 
 // ── Descriptors ────────────────────────────────────────────────────
 
@@ -224,7 +526,7 @@ pub fn slave_terminal(s: ptymodel.PtySlave) -> Result<tioattrs.TioFd, ptymodel.P
 //     ptyio.master_fd(m)
 // ```
 pub fn master_fd(m: ptymodel.PtyMaster) -> Int []
-    todo("pty-nv.ptyio.master_fd")
+    m.fd
 
 // The slave's descriptor number.
 //
@@ -236,7 +538,7 @@ pub fn master_fd(m: ptymodel.PtyMaster) -> Int []
 //     ptyio.slave_fd(s)
 // ```
 pub fn slave_fd(s: ptymodel.PtySlave) -> Int []
-    todo("pty-nv.ptyio.slave_fd")
+    s.fd
 
 // The slave's `/dev/pts/N` path.
 //
@@ -248,7 +550,7 @@ pub fn slave_fd(s: ptymodel.PtySlave) -> Int []
 //     ptyio.slave_name(s)
 // ```
 pub fn slave_name(s: ptymodel.PtySlave) -> Str []
-    todo("pty-nv.ptyio.slave_name")
+    s.name
 
 // Close the master.
 //
@@ -263,7 +565,10 @@ pub fn slave_name(s: ptymodel.PtySlave) -> Str []
 //     ptyio.close_master(m)
 // ```
 pub fn close_master(m: ptymodel.PtyMaster) [io]
-    todo("pty-nv.ptyio.close_master")
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_close(m.fd as i32)
+    let _ = rc
 
 // Close the parent's copy of the slave.
 //
@@ -280,4 +585,7 @@ pub fn close_master(m: ptymodel.PtyMaster) [io]
 //     ptyio.close_slave(s)
 // ```
 pub fn close_slave(s: ptymodel.PtySlave) [io]
-    todo("pty-nv.ptyio.close_slave")
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_close(s.fd as i32)
+    let _ = rc

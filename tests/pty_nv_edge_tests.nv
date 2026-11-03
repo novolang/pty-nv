@@ -1,0 +1,1200 @@
+// pty_nv_edge_tests.nv — the corners the oracle suites leave, and the
+// ones a pty makes easy to get wrong.
+//
+// EVERY TEST HERE CLOSES BOTH DESCRIPTORS IT OPENED, and every test
+// that started a child reaps it.  A pseudoterminal is a PAIR, and the
+// two halves have different jobs: the slave is the child's, the master
+// is the caller's, and a test that lets go of one and not the other
+// either waits forever for an end of file that a live descriptor is
+// holding open, or leaves a child behind for the next suite to trip
+// over.  The EOF tests below are the ones that make the point: the
+// kernel answers EIO on a master only once the last slave is gone.
+//
+// The suite is deliberately split.  The first half opens a pair and
+// starts NOTHING — the descriptors, the attributes and the size are
+// verifiable without a process, and they are the half a spawn cannot
+// show you.  The second half runs a real child, and only where the
+// question is about the child's own life: when a status becomes
+// available, whether it is still there afterwards, and whether a
+// signal reaches the group.
+
+use ptychild
+use ptyio
+use ptymodel
+use ptyopen
+use ptypoll
+use std.env
+use std.list
+use std.process
+use std.str
+use std.test
+use tioattrs
+use tiosize
+
+// The value a name holds in a resolved environment, or `None`.
+fn env_value(vars: [PtyEnvVar], name: Str) -> ?Str
+    var found: ?Str = None
+    for v in vars
+        if v.name == name
+            found = Some(v.value)
+    found
+
+// How many times a name appears.  `put_var` exists so that the answer
+// to a child's `getenv` does not depend on the libc's scan order, which
+// is what a name appearing twice would mean.
+fn count_named(vars: [PtyEnvVar], name: Str) -> Int
+    var n = 0
+    for v in vars
+        if v.name == name
+            n = n + 1
+    n
+
+// How many entries are a repeat of a name already seen.  Zero for any
+// environment built by this package.
+fn repeats(vars: [PtyEnvVar]) -> Int
+    var n = 0
+    for i in 0..list.len(vars)
+        for j in i + 1..list.len(vars)
+            if vars[j].name == vars[i].name
+                n = n + 1
+    n
+
+// Wait, with a deadline, for a child to stop being merely running.
+//
+// A bounded loop rather than one wait: the child exits asynchronously,
+// so the question is not "has it exited" but "has it exited by now",
+// and a test that answered that with a single non-blocking call would
+// be asserting the speed of the machine it ran on.
+fn await_end(c: PtyChild, m: PtyMaster, tries: Int) -> Bool [io]
+    var running = true
+    var i = 0
+    while running and i < tries
+        running = ptychild.is_running(c)
+        if running
+            let _ = ptypoll.wait_ready(ptypoll.poll_set([m]), 100)
+        i = i + 1
+    not running
+
+// Wait the given number of milliseconds without opening anything.
+//
+// An empty poll set has no descriptors in it, so the deadline is all
+// the poll has — the same sleep `ptychild.terminate` spends its grace
+// period in, and the reason this suite reads no clock either.
+fn pause(ms: Int) [io]
+    let _ = ptypoll.wait_ready(ptypoll.poll_set([]), ms)
+
+// The slave attributes of a pair this test opens and closes again, so
+// that a request can be given some.
+//
+// There is no `TioAttrs` literal to write — the type belongs to
+// termios-nv and its bytes are the kernel's — so the only way to hold
+// one is to read it off a terminal, which is what a caller does too.
+fn fresh_attrs() -> ?TioAttrs [io]
+    match ptyopen.open_pair(ptymodel.default_spawn_size())
+        Err(_) => None
+        Ok(p)  =>
+            let got = ptyio.slave_attrs(p.slave)
+            ptyio.close_slave(p.slave)
+            ptyio.close_master(p.master)
+            match got
+                Err(_) => None
+                Ok(a)  => Some(a)
+
+// ── No child anywhere: the pair, its shape, and what it answers ─────
+
+@test
+fn test_closing_the_last_slave_makes_the_master_answer_end_of_file() [io]
+    // THE KERNEL'S EOF FOR A PTY MASTER IS EIO, not the zero-length
+    // read a pipe answers, and a pump that surfaced it as an error
+    // would report a pane's ordinary close as a broken pane.  No child
+    // anywhere: the parent's own slave is the only copy, so letting go
+    // of it is exactly what a child exiting does to the master.
+    match ptyopen.open_pair(ptymodel.default_spawn_size())
+        Err(_) => test.case("no pty available here")
+        Ok(p)  =>
+            ptyio.close_slave(p.slave)
+
+            match ptyio.read(p.master, [], 64)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("end of file, and not a refusal")
+                    test.assert(r.at_eof)
+
+                    test.case("nothing was read, and it is not a would-block")
+                    test.assert(r.read_count == 0)
+                    test.assert(not r.would_block)
+
+            match ptyio.write(p.master, [0x68, 0x69])
+                Err(_) => test.assert(false)
+                Ok(n)  =>
+                    // A short write is normal, and zero is the
+                    // shortest one: a master with no slave still takes
+                    // bytes, because the kernel holds them until one
+                    // appears.  Pinned because the alternative — an
+                    // error — is what a pump would have to special-case.
+                    test.case("a write with no reader is still accepted")
+                    test.assert(n >= 0)
+
+            ptyio.close_master(p.master)
+
+@test
+fn test_a_zero_length_read_asks_the_kernel_nothing() [io]
+    // A zero-length read is a syscall whose answer is zero — the same
+    // answer as end of file — so it is not made.  Otherwise a caller
+    // draining a buffer they had emptied would be told the child had
+    // gone.
+    match ptyopen.open_pair(ptymodel.default_spawn_size())
+        Err(_) => test.case("no pty available here")
+        Ok(p)  =>
+            match ptyio.read(p.master, [0x41], 0)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("the caller's buffer comes back untouched")
+                    test.assert(list.len(r.bytes) == 1)
+
+                    test.case("and neither not-an-error answer is claimed")
+                    test.assert(r.read_count == 0)
+                    test.assert(not r.at_eof)
+                    test.assert(not r.would_block)
+
+            match ptyio.write(p.master, [])
+                Err(_) => test.assert(false)
+                Ok(n)  =>
+                    test.case("an empty write wrote nothing, and that is not a failure")
+                    test.assert(n == 0)
+
+            ptyio.close_slave(p.slave)
+            ptyio.close_master(p.master)
+
+@test
+fn test_the_slaves_attributes_change_what_comes_back_off_the_master() [io]
+    // ECHO is not a structure to compare: it is the kernel writing each
+    // byte back as it arrives.  On an echoing slave a line typed at the
+    // master comes back; in raw mode nothing does, because the line
+    // discipline that echoed it is off.  This is the half of
+    // `set_slave_attrs` that a value-shaped assertion cannot reach, and
+    // the reason the attributes are termios-nv's value rather than a
+    // second spelling of one.
+    match ptyopen.open_pair(ptymodel.default_spawn_size())
+        Err(_) => test.case("no pty available here")
+        Ok(p)  =>
+            test.case("non-blocking, so a quiet master answers instead of hanging a test")
+            test.assert_none(ptyio.set_nonblocking(p.master, true))
+            test.assert(ptyio.is_nonblocking(p.master))
+
+            match ptyio.write_all(p.master, [0x68, 0x69, 0x0A])
+                Err(_) => test.assert(false)
+                Ok(n)  =>
+                    test.case("the whole line went in")
+                    test.assert(n == 3)
+
+            // The echo is the LINE DISCIPLINE's, and the kernel is free
+            // to run it on a workqueue rather than inside the write, so
+            // it is waited for rather than assumed present on the very
+            // next read.
+            let _ = ptypoll.wait_ready(ptypoll.poll_set([p.master]), 500)
+
+            match ptyio.read(p.master, [], 64)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("and the terminal echoed it straight back")
+                    test.assert(r.read_count > 0)
+
+            match ptyio.slave_attrs(p.slave)
+                Err(_) => test.assert(false)
+                Ok(a)  =>
+                    test.case("a fresh slave is canonical and echoing, like any terminal")
+                    test.assert(tioattrs.flags_of(a).canonical)
+                    test.assert(tioattrs.flags_of(a).echo)
+
+                    let quiet = tioattrs.raw_attrs(a, TioRawFull)
+
+                    test.case("raw mode is accepted on the slave")
+                    test.assert_none(ptyio.set_slave_attrs(p.slave, quiet))
+
+                    match ptyio.slave_attrs(p.slave)
+                        Err(_) => test.assert(false)
+                        Ok(b)  =>
+                            test.case("and it is what the descriptor reads back")
+                            test.assert(not tioattrs.flags_of(b).echo)
+                            test.assert(not tioattrs.flags_of(b).canonical)
+
+            match ptyio.write(p.master, [0x79, 0x6F, 0x0A])
+                Err(_) => test.assert(false)
+                Ok(_)  => test.case("the same line goes in")
+
+            // Given the same time the echo had above, and the answer is
+            // now the opposite one.
+            let _ = ptypoll.wait_ready(ptypoll.poll_set([p.master]), 200)
+
+            match ptyio.read(p.master, [], 64)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("and now nothing comes back off it")
+                    test.assert(r.would_block or r.read_count == 0)
+
+            test.case("blocking again, and it is the flag that changed and nothing else")
+            test.assert_none(ptyio.set_nonblocking(p.master, false))
+            test.assert(not ptyio.is_nonblocking(p.master))
+
+            ptyio.close_slave(p.slave)
+            ptyio.close_master(p.master)
+
+@test
+fn test_a_descriptor_that_is_gone_is_not_a_pty() [io]
+    // The refusal a caller actually meets: the pane was closed under a
+    // pump that still holds the value.  Every entry point that takes a
+    // raw descriptor answers `PtyNotAPty` with the number, rather than
+    // a read of whatever slot the kernel handed out next.
+    match ptyopen.open_pair(ptymodel.default_spawn_size())
+        Err(_) => test.case("no pty available here")
+        Ok(p)  =>
+            test.case("the slave carries the kernel's own name for it")
+            test.assert(str.starts_with(ptyio.slave_name(p.slave), "/dev/pts/"))
+
+            test.case("both ends answer as terminals while they are open")
+            match ptyio.master_terminal(p.master)
+                Err(_) => test.assert(false)
+                Ok(t)  =>
+                    test.case("the master is the descriptor that went in")
+                    test.assert_eq(tioattrs.fd_of(t), ptyio.master_fd(p.master))
+
+            match ptyio.slave_terminal(p.slave)
+                Err(_) => test.assert(false)
+                Ok(_)  => test.case("and so does the slave")
+
+            let master_fd = ptyio.master_fd(p.master)
+            ptyio.close_slave(p.slave)
+            ptyio.close_master(p.master)
+
+            match ptyio.master_terminal(p.master)
+                Ok(_)  => test.assert(false)
+                Err(e) =>
+                    match e
+                        PtyNotAPty(fd) =>
+                            test.case("the closed master is named, not guessed at")
+                            test.assert(fd == master_fd)
+                        _              => test.assert(false)
+
+            match ptyio.size_of(p.master)
+                Ok(_)  => test.assert(false)
+                Err(_) => test.case("and it has no size left to read")
+
+            match ptychild.foreground_group(p.master)
+                Ok(_)  => test.assert(false)
+                Err(_) => test.case("and no foreground group")
+
+            match ptyio.slave_attrs(p.slave)
+                Ok(_)  => test.assert(false)
+                Err(_) => test.case("nor the closed slave attributes")
+
+            // The same refusal from every entry point that carries the
+            // work to the kernel, because a pump holds these values
+            // after the close and one of them that answered silently
+            // would be a read of whatever slot the kernel handed out
+            // next.  EBADF is the errno a closed descriptor gives.
+            test.case("a read off a closed master names the descriptor")
+            match ptyio.read(p.master, [], 64)
+                Ok(_)  => test.assert(false)
+                Err(e) =>
+                    match e
+                        PtyReadFailed(errno) => test.assert_eq(errno, 9)
+                        _                    => test.assert(false)
+
+            test.case("and so does a write to it")
+            match ptyio.write(p.master, [0x78])
+                Ok(_)  => test.assert(false)
+                Err(e) =>
+                    match e
+                        PtyWriteFailed(errno) => test.assert_eq(errno, 9)
+                        _                     => test.assert(false)
+
+            test.case("write_all refuses rather than waiting on it")
+            match ptyio.write_all(p.master, [0x78])
+                Ok(_)  => test.assert(false)
+                Err(_) => test.case("refused")
+
+            test.case("non-blocking mode cannot be set on what is not open")
+            match ptyio.set_nonblocking(p.master, true)
+                Some(e) =>
+                    match e
+                        PtyNotAPty(fd) => test.assert_eq(fd, master_fd)
+                        _              => test.assert(false)
+                None    => test.assert(false)
+
+            test.case("and it is not in a mode it could not be put in")
+            test.assert(not ptyio.is_nonblocking(p.master))
+
+            test.case("resizing it is refused rather than guessed at")
+            match ptyio.resize(p.master, ptymodel.default_spawn_size())
+                Some(_) => test.case("refused: there is no terminal to reach")
+                None    => test.assert(false)
+
+// ── The request, resolved without starting anything ────────────────
+
+@test
+fn test_the_environment_a_child_would_get_is_resolved_without_a_fork() [io]
+    // "What did my pane's shell start with" is a question a user asks,
+    // and a package where the only way to answer it is to fork cannot
+    // be asked it in a test at all.
+    let minimal = ptyopen.without_parent_env(ptyopen.spawn_request(["/bin/sh"]))
+    let bare = ptyopen.environment_of(minimal)
+
+    test.case("nothing inherited means the term, and only the term")
+    test.assert_eq(list.len(bare), 1)
+    match env_value(bare, "TERM")
+        None    => test.assert(false)
+        Some(t) =>
+            test.case("with a value the spawner supplied")
+            test.assert(str.len(t) > 0)
+
+    let chosen = ptyopen.environment_of(ptyopen.with_term(minimal, "vt100"))
+    match env_value(chosen, "TERM")
+        None    => test.assert(false)
+        Some(t) =>
+            test.case("and it is the request's own, not the parent's")
+            test.assert_eq_str(t, "vt100")
+
+    let twice = ptyopen.with_env(ptyopen.with_env(minimal, "NOVOMUX", "1"), "NOVOMUX", "2")
+
+    test.case("setting a name twice is still two entries in the request")
+    test.assert_eq(list.len(twice.env), 2)
+
+    test.case("and ONE variable in the environment the child would get")
+    test.assert_eq(count_named(ptyopen.environment_of(twice), "NOVOMUX"), 1)
+
+    match env_value(ptyopen.environment_of(twice), "NOVOMUX")
+        None    => test.assert(false)
+        Some(v) =>
+            test.case("holding the last value set")
+            test.assert_eq_str(v, "2")
+
+    let by_hand = ptyopen.with_env(minimal, "TERM", "dumb")
+    match env_value(ptyopen.environment_of(by_hand), "TERM")
+        None    => test.assert(false)
+        Some(t) =>
+            test.case("a caller who set TERM by hand is not overruled")
+            test.assert_eq_str(t, "dumb")
+
+@test
+fn test_the_inherited_environment_is_the_parents_minus_term() [io]
+    // The child is talking to whatever reads the master, so an
+    // inherited `$TERM` describes the wrong terminal — and a shell
+    // whose terminfo lookup fails re-echoes whole lines instead of
+    // moving the cursor.
+    let vars = ptyopen.environment_of(ptyopen.spawn_request(["/bin/sh"]))
+
+    test.case("exactly one TERM, the request's")
+    test.assert_eq(count_named(vars, "TERM"), 1)
+
+    test.case("and no name anywhere appears twice")
+    test.assert_eq(repeats(vars), 0)
+
+    match env.get("NOVOMUX_PROBE")
+        None    =>
+            let marked = ptyopen.with_env(ptyopen.spawn_request(["/bin/sh"]), "NOVOMUX_PROBE", "yes")
+            match env_value(ptyopen.environment_of(marked), "NOVOMUX_PROBE")
+                None    => test.assert(false)
+                Some(v) =>
+                    test.case("a variable the request sets is in the resolved environment")
+                    test.assert_eq_str(v, "yes")
+        Some(_) =>
+            test.case("this process already had the probe variable")
+
+@test
+fn test_the_login_shell_is_the_users_and_its_argv0_carries_the_dash() [io]
+    // Forty years old, with no other spelling, and what a user sees is
+    // whether their profile was read.
+    let shell = ptyopen.default_shell()
+
+    test.case("never empty: an empty name is worse than /bin/sh")
+    test.assert(str.len(shell) > 0)
+
+    match env.get("SHELL")
+        Some(s) =>
+            if str.len(s) > 0
+                test.case("a chosen shell is the one the user chose")
+                test.assert_eq_str(shell, s)
+            else
+                test.case("an empty SHELL is a session that chose nothing")
+        None    =>
+            test.case("no SHELL at all falls back to sh")
+            test.assert_eq_str(shell, "/bin/sh")
+
+    let argv = ptyopen.login_argv("/usr/local/bin/zsh")
+
+    test.case("one argument")
+    test.assert_eq(list.len(argv), 1)
+
+    test.case("the NAME with the dash on it, not the path")
+    test.assert_eq_str(argv[0], "-zsh")
+
+    test.case("so no separator survives into it")
+    test.assert(not str.contains(argv[0], "/"))
+
+    let bare = ptyopen.login_argv("bash")
+
+    test.case("a shell named with no path is the same shape")
+    test.assert_eq_str(bare[0], "-bash")
+
+    // A path with a trailing slash has no last component, and the
+    // interface says the path is left alone rather than answered with
+    // an empty name — `-` on its own names nothing an exec could find.
+    let trailing = ptyopen.login_argv("/opt/shells/")
+
+    test.case("a trailing slash has no last component to name")
+    test.assert_eq_str(trailing[0], "-/opt/shells/")
+
+    // The other half of "a session that chose nothing": a `SHELL` that
+    // exported an empty value falls back to `/bin/sh` exactly as an
+    // absent one does.  The variable is put back before the test ends,
+    // so no other test sees a different environment than it started
+    // with.
+    let saved = env.get("SHELL") ?? ""
+    process.env_set("SHELL", "")
+
+    test.case("a SHELL set to nothing falls back to sh")
+    test.assert_eq_str(ptyopen.default_shell(), "/bin/sh")
+
+    process.env_set("SHELL", saved)
+
+// ── A real child: the descriptor half of a spawn ───────────────────
+
+@test
+fn test_a_line_written_to_the_master_reaches_a_child_and_comes_back() [io]
+    // The writer's half of the pair, which no value-shaped assertion
+    // covers: bytes written to the master arrive as the slave's input.
+    // `/bin/cat` is the smallest program that turns that into an answer
+    // on the master, and the answer is read off the master and nowhere
+    // else — what the child did with it is the child's business.
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/cat"]))
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            test.assert_none(ptyio.set_nonblocking(s.master, true))
+
+            match ptyio.write_all(s.master, [0x68, 0x69, 0x0A])
+                Err(_) => test.assert(false)
+                Ok(n)  =>
+                    test.case("three bytes went, and all three")
+                    test.assert(n == 3)
+
+            let set = ptypoll.poll_set([s.master])
+            let ready = ptypoll.wait_ready(set, 2000)
+
+            match ready
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("the master is readable inside the deadline")
+                    test.assert(ptypoll.is_readable(r, 0))
+
+            match ptyio.read(s.master, [], 4096)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("and reading it answers bytes rather than would-block")
+                    test.assert(r.read_count > 0)
+                    test.assert(not r.at_eof)
+                    test.assert(not r.would_block)
+
+            match ptychild.terminate(s.child, 500)
+                Err(_) => test.assert(false)
+                Ok(e)  =>
+                    test.case("the pane's child ended")
+                    test.assert(ptymodel.exit_is_final(e))
+
+            ptyio.close_master(s.master)
+
+@test
+fn test_a_pane_reports_its_child_as_running_without_consuming_the_status() [io]
+    // THE ASK THAT MUST NOT REAP.  A pump asks this once per pane per
+    // tick, and a question that consumed the status would make the wait
+    // that follows answer `PtyChildGone` — the pane's exit code lost to
+    // a liveness check.  A shell reading its terminal is running for as
+    // long as nothing feeds it.
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/sh"]))
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            test.case("a shell waiting for input is running")
+            test.assert(ptychild.is_running(s.child))
+
+            test.case("and asking twice does not change the answer")
+            test.assert(ptychild.is_running(s.child))
+
+            match ptychild.try_wait(s.child)
+                Ok(None) =>
+                    test.case("the non-blocking wait agrees, and has taken nothing")
+                _        => test.assert(false)
+
+            match ptychild.terminate(s.child, 500)
+                Err(_) => test.assert(false)
+                Ok(e)  =>
+                    test.case("so the status is still there to be read")
+                    test.assert(ptymodel.exit_is_final(e))
+
+            test.case("and a reaped child is not running")
+            test.assert(not ptychild.is_running(s.child))
+
+            ptyio.close_master(s.master)
+
+@test
+fn test_a_child_that_exited_is_still_waitable_and_the_master_is_at_eof() [io]
+    // Two facts about the same moment, and both are the package's
+    // promises.  The child has exited but has not been reaped: the
+    // liveness question says it is not running, and the status is STILL
+    // there for the wait that follows.  And the master has become
+    // readable-forever, which is the cue a pump reaps on — it is at end
+    // of file because the parent closed its own copy of the slave, not
+    // merely because the child is gone.
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/sh", "-c", "exit 7"]))
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            test.case("the child ended, with no status taken yet")
+            test.assert(await_end(s.child, s.master, 50))
+
+            match ptychild.wait(s.child)
+                Err(_) => test.assert(false)
+                Ok(e)  =>
+                    test.case("the status survived the question")
+                    test.assert(ptymodel.exit_is_final(e))
+                    test.assert_eq(ptymodel.shell_status(e), 7)
+
+            match ptyio.read(s.master, [], 4096)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("and the master answers end of file")
+                    test.assert(r.at_eof)
+                    test.assert(r.read_count == 0)
+
+            match ptychild.try_wait(s.child)
+                Err(e) =>
+                    match e
+                        PtyChildGone(pid) =>
+                            test.case("a status is taken exactly once, and the pid is named")
+                            test.assert(pid == ptychild.pid_of(s.child))
+                        _                 => test.assert(false)
+                Ok(_)  => test.assert(false)
+
+            test.case("and signalling a reaped child is refused rather than sent")
+            test.assert_some(ptychild.signal(s.child, PTY_SIGCONT))
+            test.assert_some(ptychild.signal_group(s.child, PTY_SIGCONT))
+
+            ptyio.close_master(s.master)
+
+@test
+fn test_terminate_escalates_past_a_child_that_ignores_sigterm() [io]
+    // SIGTERM, a grace period, then SIGKILL to whatever is still there.
+    // A child that TRAPS SIGTERM is the only way to see the second
+    // half: killing at once loses a shell's history file, and waiting
+    // forever hangs a multiplexer on a program that caught the polite
+    // one and meant to keep going.
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/sh", "-c", "trap '' TERM; echo r; read x"]))
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            // THE LINE WAITED FOR IS THE TRAP, not the program.
+            // `trap '' TERM` runs a moment after the exec, and a
+            // SIGTERM that arrives before it is not ignored at all —
+            // which is the whole difference between this test watching
+            // the escalation and watching the polite signal land.
+            test.assert_none(ptyio.set_nonblocking(s.master, true))
+            let _ = ptypoll.wait_ready(ptypoll.poll_set([s.master]), 2000)
+            let _ = ptyio.read(s.master, [], 64)
+
+            test.case("running, with SIGTERM ignored and the terminal to read")
+            test.assert(ptychild.is_running(s.child))
+
+            match ptychild.terminate(s.child, 300)
+                Err(_) => test.assert(false)
+                Ok(e)  =>
+                    test.case("it ended")
+                    test.assert(ptymodel.exit_is_final(e))
+
+                    test.case("and it was the uncatchable one that ended it")
+                    test.assert_eq(ptymodel.shell_status(e), 128 + PTY_SIGKILL)
+
+            ptyio.close_master(s.master)
+
+@test
+fn test_the_foreground_group_of_a_fresh_child_is_the_childs_own() [io]
+    // `setsid` and `TIOCSCTTY` are what make the slave a CONTROLLING
+    // terminal, and the kernel's answer to `tcgetpgrp` is what proves
+    // it: a session leader that acquired the terminal has its own group
+    // in the foreground before it has run anything.  Without that,
+    // Ctrl-C raises nothing anywhere.
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/sh"]))
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            match ptychild.foreground_group(s.master)
+                Err(_) => test.assert(false)
+                Ok(g)  =>
+                    test.case("the child's own group, which is its pid")
+                    test.assert_eq(g, ptychild.pgid_of(s.child))
+                    test.assert_eq(ptychild.pgid_of(s.child), ptychild.pid_of(s.child))
+
+            let _ = ptychild.terminate(s.child, 500)
+            ptyio.close_master(s.master)
+
+@test
+fn test_the_spawn_size_comes_off_the_request_and_not_off_the_unit_default() [io]
+    // The request's size is the size the pair is OPENED at, so the
+    // child's first `TIOCGWINSZ` is already right and a full-screen
+    // program does not draw one frame at the wrong geometry.  Read
+    // back off the master, which is the same terminal the child holds.
+    let want = tiosize.win_size(52, 211)
+    let req = ptyopen.with_size(ptyopen.spawn_request(["/bin/sh"]), want)
+
+    match ptyopen.spawn(req)
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            match ptyio.size_of(s.master)
+                Err(_)  => test.assert(false)
+                Ok(got) =>
+                    test.case("the geometry the request asked for")
+                    test.assert(tiosize.size_eq(got, want))
+
+                    test.case("and not the 24 x 80 a fresh request starts at")
+                    test.assert(not tiosize.size_eq(got, ptymodel.default_spawn_size()))
+
+            let _ = ptychild.terminate(s.child, 500)
+            ptyio.close_master(s.master)
+
+@test
+fn test_a_failed_exec_answers_with_the_program_and_the_execs_own_errno() [io]
+    // The whole reason for the close-on-exec pipe.  The conventional
+    // answer — a diagnostic on stderr and `_exit(127)` — cannot be told
+    // apart from a program that ran and exited 127, and those are
+    // different bugs with different fixes.  The errno has to be the
+    // exec's, not a constant the child chose to write.
+    match ptyopen.spawn(ptyopen.spawn_request(["/nonexistent/definitely-not-a-program"]))
+        Ok(s)  =>
+            let _ = ptychild.terminate(s.child, 500)
+            ptyio.close_master(s.master)
+            test.assert(false)
+        Err(e) =>
+            match e
+                PtyExecFailed(program, why) =>
+                    test.case("the program named is the one that was asked for")
+                    test.assert_eq_str(program, "/nonexistent/definitely-not-a-program")
+
+                    test.case("and the errno is the exec's own: ENOENT")
+                    test.assert_eq(why, 2)
+
+                _                           => test.assert(false)
+
+// ── The set, at its edges ──────────────────────────────────────────
+
+@test
+fn test_an_index_below_zero_is_refused_by_both_accessors() [io]
+    // A pump that has walked off the front of its own list is the same
+    // off-by-one as one that walked off the end, and the two are
+    // answered the same way rather than one of them panicking.
+    match ptypoll.drop_at(ptypoll.poll_set([]), 0 - 1)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                PtyIndexOutOfRange(i, n) =>
+                    test.case("the index that was asked for")
+                    test.assert_eq(i, 0 - 1)
+
+                    test.case("and the length it was asked of")
+                    test.assert_eq(n, 0)
+
+                _                        => test.assert(false)
+
+    match ptypoll.master_at(ptypoll.poll_set([]), 0 - 1)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                PtyIndexOutOfRange(i, _) =>
+                    test.case("the same refusal from the other accessor")
+                    test.assert_eq(i, 0 - 1)
+                _                        => test.assert(false)
+
+@test
+fn test_the_extra_descriptor_alone_is_something_ready() [io]
+    // The host terminal waking the loop with no pane doing anything:
+    // `anything_ready` has to say yes, or a multiplexer that polls on a
+    // pane's timeout answers the user's keystroke late.
+    let r = PtyReady { readable: [], hungup: [], extra_ready: true, timed_out: false }
+
+    test.case("nothing on a pty")
+    test.assert(not ptypoll.is_readable(r, 0))
+
+    test.case("but the loop must wake")
+    test.assert(ptypoll.anything_ready(r))
+
+// ── A child that is not ours, and every failure's sentence ─────────
+
+@test
+fn test_a_child_that_was_never_ours_is_answered_and_not_waited_for() [io]
+    // The pid outlives the wait, and that cuts both ways: a pump that
+    // reaped a pane and asked again, or a caller that built the value
+    // by hand, has to be ANSWERED rather than left blocking on a
+    // process that will never be waited for.  The pid below is past
+    // any this machine could have handed out.
+    let gone = PtyChild { pid: 99999999, pgid: 99999999 }
+
+    test.case("not running: there is no such process to be running")
+    test.assert(not ptychild.is_running(gone))
+
+    match ptychild.try_wait(gone)
+        Err(e) =>
+            match e
+                PtyChildGone(pid) => test.assert_eq(pid, 99999999)
+                _                 => test.assert(false)
+        Ok(_)  => test.assert(false)
+
+    test.case("the blocking wait is refused too, rather than waiting forever")
+    match ptychild.wait(gone)
+        Err(_) => test.case("refused")
+        Ok(_)  => test.assert(false)
+
+    test.case("and terminate gives up instead of polling for a status")
+    match ptychild.terminate(gone, 50)
+        Err(_) => test.case("refused")
+        Ok(_)  => test.assert(false)
+
+    // A pid of zero is not a child either, and the kernel refuses the
+    // question itself rather than answering it: EINVAL, measured here.
+    // What a caller gets back is still the boolean it asked for, and
+    // not an errno it would have to interpret.
+    let zero = PtyChild { pid: 0, pgid: 0 }
+
+    test.case("a pid of zero is not running, and asking is not an error")
+    test.assert(not ptychild.is_running(zero))
+
+@test
+fn test_every_failure_has_a_sentence_and_a_shell_status_folds() []
+    // `message` is what `impl Error` promises and what a log line
+    // carries: every variant answers with one, and the two that carry a
+    // program name or a pid say which.  A failure a user cannot read is
+    // a failure a user cannot report.
+    let failures = [
+        PtyOpenFailed(5), PtySpawnFailed(11), PtyExecFailed("/opt/x", 2),
+        PtyReadFailed(9), PtyWriteFailed(9), PtyResizeFailed(25),
+        PtySignalFailed(3), PtyWaitFailed(4), PtyChildGone(4242),
+        PtyNotAPty(7), PtyIndexOutOfRange(3, 2)]
+
+    test.case("eleven variants, and every one of them says something")
+    test.assert_eq(list.len(failures), 11)
+
+    var shortest = 1000
+    for failure in failures
+        let sentence = failure.message()
+        if str.len(sentence) < shortest
+            shortest = str.len(sentence)
+
+    test.assert(shortest > 0)
+
+    let exec = PtyExecFailed("/opt/x", 2)
+    let reaped = PtyChildGone(4242)
+    let index = PtyIndexOutOfRange(3, 2)
+
+    test.case("the exec's sentence names the program that was asked for")
+    test.assert(str.contains(exec.message(), "/opt/x"))
+
+    test.case("the reaped child's names the pid")
+    test.assert(str.contains(reaped.message(), "4242"))
+
+    test.case("and the index's names both numbers")
+    test.assert(str.contains(index.message(), "3"))
+    test.assert(str.contains(index.message(), "2"))
+
+    // The third exit case, which no wait in this package can produce
+    // (see the note on `exit_of_status`), still folds the shell's way:
+    // a caller holding one of these has to answer with a number
+    // eventually, and this is the number a shell would print.
+    test.case("a stopped child folds the way a shell reports one")
+    test.assert_eq(ptymodel.shell_status(PtyStopped(PTY_SIGTSTP)), 148)
+
+    test.case("and the other two cases are the code and 128 plus the signal")
+    test.assert_eq(ptymodel.shell_status(PtyExited(7)), 7)
+    test.assert_eq(ptymodel.shell_status(PtySignalled(PTY_SIGINT, false)), 130)
+    test.assert_eq(ptymodel.shell_status(PtySignalled(PTY_SIGKILL, true)), 137)
+
+// ── A pair the caller hands over, and a pane closed for good ───────
+
+@test
+fn test_close_session_shuts_the_master_and_hangs_the_child_up() [io]
+    // The teardown a pump runs when a pane goes away, and both halves
+    // are promises: the master is closed, so the child's next read of
+    // its terminal answers end of file, and the SIGHUP goes to the
+    // process GROUP, which is what reaches the program the user is
+    // looking at rather than the shell that started it.
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/sh", "-c", "sleep 5"]))
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            test.case("a signal to the child alone is delivered, and reported as such")
+            test.assert_none(ptychild.signal(s.child, ptymodel.PTY_SIGCONT))
+
+            test.case("the close reports nothing wrong")
+            test.assert_none(ptyopen.close_session(s))
+
+            // The hangup is asynchronous, so the question is "gone by
+            // now" rather than "gone"; a child that outlived the close
+            // would be the pane that will not close.
+            var gone = false
+            var i = 0
+            while not gone and i < 40
+                gone = not ptychild.is_running(s.child)
+                if not gone
+                    pause(50)
+                i = i + 1
+
+            test.case("and the child that was holding the pane is gone")
+            test.assert(gone)
+
+            match ptychild.wait(s.child)
+                Err(_) => test.assert(false)
+                Ok(e)  =>
+                    test.case("the exit is final, and it outlived the descriptor")
+                    test.assert(ptymodel.exit_is_final(e))
+
+@test
+fn test_a_spawn_onto_a_pair_whose_slave_is_gone_is_refused() [io]
+    // `spawn_on` takes a pair the caller opened, and a caller can have
+    // let go of its slave in the meantime.  The refusal has to come
+    // BEFORE the fork — the pair has no terminal to give a child — and
+    // the pair is torn down either way, because it was handed over on
+    // the way in.
+    match fresh_attrs()
+        None    => test.case("no pty available here")
+        Some(a) =>
+            match ptyopen.open_pair(ptymodel.default_spawn_size())
+                Err(_)   => test.case("no pty available here")
+                Ok(pair) =>
+                    let slave_fd = ptyio.slave_fd(pair.slave)
+                    ptyio.close_slave(pair.slave)
+
+                    let base = ptyopen.spawn_request(["/bin/sh"])
+                    let req = ptyopen.with_attrs(base, a)
+
+                    match ptyopen.spawn_on(pair, req)
+                        Ok(s)  =>
+                            let _ = ptychild.terminate(s.child, 500)
+                            ptyio.close_master(s.master)
+                            test.assert(false)
+                        Err(e) =>
+                            test.case("the slave that is gone is the one named")
+                            match e
+                                PtyNotAPty(fd) => test.assert_eq(fd, slave_fd)
+                                _              => test.assert(false)
+
+@test
+fn test_a_full_master_answers_zero_and_write_all_waits_for_the_reader() [io]
+    // The one place this package blocks on a child.  A non-blocking
+    // master whose terminal buffer is full answers `Ok(0)` — not an
+    // error, and not a claim to have written — and `write_all` is the
+    // documented wait for the reader that makes room.  The child reads
+    // nothing for a moment, so the buffer really does fill, and then
+    // reads and discards everything: the wait is what makes the rest of
+    // the bytes go rather than being dropped.
+    match fresh_attrs()
+        None    => test.case("no pty available here")
+        Some(a) =>
+            // Raw attributes, so the terminal does not echo the bytes
+            // back at the master being written to.  A request carrying
+            // attributes is the shape a terminal emulator's first pane
+            // uses, so it is the shape under test here.
+            let line = "sleep 1; exec cat > /dev/null"
+            let base = ptyopen.spawn_request(["/bin/sh", "-c", line])
+            let req = ptyopen.with_attrs(base, tioattrs.raw_attrs(a, TioRawFull))
+
+            match ptyopen.spawn(req)
+                Err(_) => test.case("no pty available here")
+                Ok(s)  =>
+                    test.assert_none(ptyio.set_nonblocking(s.master, true))
+
+                    let big = bytes.to_byte_list(bytes.zeros(262144))
+                    let offered = list.len(big)
+
+                    // Fill the buffer: the write that finds it full
+                    // answers zero, and those bytes stay the caller's.
+                    var sent = 0
+                    var refused = false
+                    var i = 0
+                    while i < 64 and not refused
+                        match ptyio.write(s.master, big)
+                            Ok(k)  =>
+                                if k == 0
+                                    refused = true
+                                else
+                                    sent = sent + k
+                            Err(_) =>
+                                i = 64
+                        i = i + 1
+
+                    test.case("the master answered zero rather than losing bytes")
+                    test.assert(refused)
+
+                    test.case("and the buffer took only part of what was offered")
+                    test.assert(sent < offered)
+
+                    // Now the wait: the child is still asleep, so this
+                    // write finds the buffer full and the poll that
+                    // follows is what waits for it to be read.
+                    let rest = bytes.to_byte_list(bytes.zeros(65536))
+                    match ptyio.write_all(s.master, rest)
+                        Err(_) => test.assert(false)
+                        Ok(k)  =>
+                            test.case("every byte of it went, none dropped")
+                            test.assert_eq(k, 65536)
+
+                    test.case("and an empty write is nothing to send, not a wait")
+                    match ptyio.write_all(s.master, [])
+                        Ok(k)  => test.assert_eq(k, 0)
+                        Err(_) => test.assert(false)
+
+                    let _ = ptychild.terminate(s.child, 500)
+                    ptyio.close_master(s.master)
+
+// ── A signal arriving while the package is blocked ─────────────────
+
+@test
+fn test_an_interrupted_wait_is_retried_and_never_surfaced() [io]
+    // `EINTR` is the one errno a caller must never have to special-case
+    // on every tick, so the read and the wait retry it instead of
+    // reporting it.  The signal is real and comes from the child, which
+    // is the only other process here; the handler that keeps it from
+    // ending this process is the runtime's own, installed by asking
+    // whether a shutdown was requested.
+    let _ = process.shutdown_requested()
+    let me = str.from_int(process.pid())
+
+    // Signal, then say something: the read below is blocked across the
+    // signals, and the line is what lets the retry finish whether or
+    // not one of them interrupted it.  `echo` rather than `printf`,
+    // because the slave is canonical and a line discipline hands
+    // nothing over until the line ends.
+    //
+    // A burst and not one signal, because one signal is a coin flip:
+    // it can be delivered before this test reaches the read at all —
+    // more easily on a loaded machine — and then nothing was
+    // interrupted.  Ten signals across a second all land while the
+    // read is blocked, so the retry runs every time.
+    var burst = ""
+    var b = 0
+    while b < 10
+        burst = burst + "sleep 0.1; kill -TERM " + me + "; "
+        b = b + 1
+
+    let line = burst + "echo go"
+
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/sh", "-c", line]))
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            match ptyio.read(s.master, [], 64)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    // The read was blocked when the signal arrived, and
+                    // it answered the child's line anyway: that is the
+                    // retry working.  What came back is the child's own
+                    // line — `go` and the line ending the terminal's
+                    // output processing gives it, which is four bytes
+                    // and not three.
+                    var text = ""
+                    for b in r.bytes
+                        text = text + str.from_byte(b as Int)
+
+                    test.case("the read answered the child's line, not an errno")
+                    test.assert(str.starts_with(text, "go"))
+                    test.assert_eq(r.read_count, list.len(r.bytes))
+                    test.assert(not r.at_eof)
+                    test.assert(not r.would_block)
+
+            let _ = ptychild.wait(s.child)
+            ptyio.close_master(s.master)
+
+    // The same interrupt, this time while the package is waiting in a
+    // poll.  The child exits while the wait is still running, so the
+    // wait is woken by the hangup either way; what this half is for is
+    // that a signal arriving inside it is not what the caller sees.
+    let settle = "sleep 0.2; kill -TERM " + me + "; sleep 0.3"
+
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/sh", "-c", settle]))
+        Err(_) => test.case("no pty available here")
+        Ok(t)  =>
+            match ptypoll.wait_ready(ptypoll.poll_set([t.master]), 3000)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("the wait answered rather than refusing")
+                    test.assert(ptypoll.is_hungup(r, 0) or r.timed_out)
+
+            let _ = ptychild.wait(t.child)
+            ptyio.close_master(t.master)
+
+@test
+fn test_a_blocked_write_is_retried_across_the_signals_it_meets() [io]
+    // The write side of the same promise the read side already proves.
+    // A blocking master whose terminal buffer is full puts the caller
+    // inside the write until the child reads, and a signal that arrives
+    // there must not surface as `EINTR` — the last test's retry, on the
+    // half of the package a terminal emulator spends its time in.
+    //
+    // The child signals this process for a second and only then starts
+    // reading, so every write below is blocked while the signals land.
+    // The master is deliberately left blocking: that is the mode a
+    // caller writes from when they are not running a loop.
+    let _ = process.shutdown_requested()
+    let me = str.from_int(process.pid())
+
+    var burst = ""
+    var b = 0
+    while b < 10
+        burst = burst + "sleep 0.1; kill -TERM " + me + "; "
+        b = b + 1
+
+    match fresh_attrs()
+        None    => test.case("no pty available here")
+        Some(a) =>
+            let attrs = tioattrs.raw_attrs(a, TioRawFull)
+            let line = burst + "exec cat > /dev/null"
+            let base = ptyopen.spawn_request(["/bin/sh", "-c", line])
+
+            // `write`, the call that answers whatever it managed.  The
+            // first calls fill the buffer and the ones after them block
+            // with nothing written, which is the state the retry is for.
+            let big = bytes.to_byte_list(bytes.zeros(262144))
+            let rounds = 16
+
+            match ptyopen.spawn(ptyopen.with_attrs(base, attrs))
+                Err(_) => test.case("no pty available here")
+                Ok(s)  =>
+                    var sent = 0
+                    var failed = false
+                    var i = 0
+                    while i < rounds and not failed
+                        match ptyio.write(s.master, big)
+                            Ok(k)  =>
+                                sent = sent + k
+                            Err(_) =>
+                                failed = true
+                        i = i + 1
+
+                    test.case("no blocked write surfaced the signal as an errno")
+                    test.assert(not failed)
+                    test.case("and the writes it met still carried bytes")
+                    test.assert(sent > 0)
+
+                    let _ = ptychild.terminate(s.child, 500)
+                    ptyio.close_master(s.master)
+
+            // `write_all`, where the wait is inside the call: the
+            // promise is all of it or an error, so a signal in the
+            // middle is not an answer either.
+            match ptyopen.spawn(ptyopen.with_attrs(base, attrs))
+                Err(_) => test.case("no pty available here")
+                Ok(t)  =>
+                    match ptyio.write_all(t.master, big)
+                        Err(_) => test.assert(false)
+                        Ok(k)  =>
+                            test.case("all of it went, signals and all")
+                            test.assert_eq(k, 262144)
+
+                    let _ = ptychild.terminate(t.child, 500)
+                    ptyio.close_master(t.master)
+
+@test
+fn test_an_extra_descriptor_wakes_the_loop_and_a_closed_one_is_named() [io]
+    // The other half of a poll set: a descriptor that is not a pty, so
+    // that the loop can be woken by the host terminal, and one that is
+    // not open at all, so that a pump gets told rather than spinning on
+    // a descriptor whose slot the kernel has handed out again.
+    match ptyopen.open_pair(ptymodel.default_spawn_size())
+        Err(_) => test.case("no pty available here")
+        Ok(p)  =>
+            let master_fd = ptyio.master_fd(p.master)
+
+            // With the parent's last slave gone the master is at
+            // hangup, so the extra entry answers ready at once — which
+            // is what makes this a test rather than a race.
+            ptyio.close_slave(p.slave)
+
+            let set = ptypoll.with_extra(ptypoll.poll_set([]), master_fd)
+
+            test.case("a set of no ptys, and still a set")
+            test.assert_eq(ptypoll.set_len(set), 0)
+
+            match ptypoll.wait_ready(set, 2000)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("the extra descriptor is what the wait answered")
+                    test.assert(r.extra_ready)
+                    test.assert(ptypoll.anything_ready(r))
+                    test.assert(not r.timed_out)
+
+            // The same wait over a master that is no longer open.  poll
+            // reports it in `revents` and returns as woken, and the
+            // answer a caller gets names the descriptor rather than
+            // saying that nothing happened.
+            ptyio.close_master(p.master)
+
+            match ptypoll.wait_ready(ptypoll.poll_set([p.master]), 2000)
+                Ok(_)  => test.assert(false)
+                Err(e) =>
+                    match e
+                        PtyNotAPty(fd) => test.assert_eq(fd, master_fd)
+                        _              => test.assert(false)
+
+@test
+fn test_a_negative_deadline_waits_however_it_is_spelled() [io]
+    // The doc block's sentence about `timeout_ms`, as a test: a
+    // negative deadline waits.  It is worth one because the number is
+    // not handed to `poll` as it arrives — `-1` is its spelling for
+    // "no deadline" and every other negative is `EINVAL` to it — and a
+    // caller who computed their way to a negative asked for the wait
+    // either way.
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/sh", "-c", "sleep 0.3; echo hi"]))
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            match ptypoll.wait_ready(ptypoll.poll_set([s.master]), 0 - 1)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("a deadline of -1 waited for the line")
+                    test.assert(ptypoll.anything_ready(r))
+                    test.assert(not r.timed_out)
+
+            // `-5`: the same request written the other way, and the
+            // number `poll` would have refused rather than waited on.
+            match ptypoll.wait_ready(ptypoll.poll_set([s.master]), 0 - 5)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("and -5 is the same request, not a refusal")
+                    test.assert(ptypoll.anything_ready(r))
+
+            let _ = ptychild.wait(s.child)
+            ptyio.close_master(s.master)
+
+@test
+fn test_the_status_outlives_the_descriptor_it_is_read_after() [io]
+    // THE HEADLINE CLAIM, in the one order the kernel allows it.  A
+    // child that is still running when the master closes dies of the
+    // hangup, so the order that proves the claim is this one: learn
+    // from the master's end of file that the child has ended, close
+    // the master, and reap the status afterwards.  The status is a
+    // value and not a row a close frees, and this is the order that
+    // shows it.
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/sh", "-c", "exit 3"]))
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            // The child writes nothing, so a blocking read answers only
+            // when the last slave is gone — which is the child's exit,
+            // and nothing has reaped anything yet.
+            match ptyio.read(s.master, [], 4096)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.case("the master answered the end of file")
+                    test.assert(r.at_eof)
+                    test.assert(not r.would_block)
+                    test.assert_eq(r.read_count, 0)
+
+            ptyio.close_master(s.master)
+
+            match ptychild.wait(s.child)
+                Err(_) => test.assert(false)
+                Ok(e)  =>
+                    test.case("the status was read after the descriptor went")
+                    test.assert_eq(ptymodel.shell_status(e), 3)
+
+            // Taken exactly once, so the second wait says so.
+            match ptychild.wait(s.child)
+                Err(_) => test.case("and there was nothing left to wait for")
+                Ok(_)  => test.assert(false)

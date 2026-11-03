@@ -1,6 +1,5 @@
 // ptyopen_tests.nv — the request is a value, and argv is a list.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`.
 //
 // THE REQUEST BUILDERS ARE `[]`, which is what lets a test assert what
 // a child WOULD be started with before anything is started.  That is

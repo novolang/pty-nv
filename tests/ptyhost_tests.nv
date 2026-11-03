@@ -1,7 +1,6 @@
 // ptyhost_tests.nv — the half that opens descriptors and starts
 // processes, exercised where it is allowed to fail.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`.
 //
 // A CONTAINER WITH NO `/dev/pts` IS A REAL PLACE, and so is a build
 // sandbox that refuses a fork.  Every function here has to answer
@@ -17,6 +16,7 @@ use ptypoll
 use std.list
 use std.str
 use std.test
+use std.time
 use tioattrs
 use tiosize
 
@@ -199,6 +199,15 @@ fn test_a_child_runs_signals_and_reports_how_it_ended() [io]
             test.case("it has a pid and a group")
             test.assert(ptychild.pid_of(s.child) > 0)
             test.assert(ptychild.pgid_of(s.child) > 0)
+
+            // The child has to be gone before the close: closing the
+            // master hangs the session up, and a shell that has not yet
+            // run `exit` ends on the hangup with status 129.  `is_running`
+            // does not reap, so the status is still there to read after.
+            var waited = 0
+            while ptychild.is_running(s.child) and waited < 2000
+                time.sleep(0.005)
+                waited = waited + 5
 
             ptyio.close_master(s.master)
 

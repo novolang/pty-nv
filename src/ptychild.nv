@@ -1,7 +1,5 @@
 // ptychild.nv — signalling the child, and finding out how it ended.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE EXIT STATUS OUTLIVES THE DESCRIPTOR, and that is the whole point
 // of this module.  A design that keeps the status in a table keyed by
 // the master descriptor has to say, in a comment, that the status must
@@ -32,6 +30,183 @@
 
 use ptymodel
 
+// ── The platform, and the private helpers ────────────────────────────
+
+// The five libc entry points this module needs.
+//
+// `kill` and `killpg` deliver the signal, and the second is the one
+// that matters here: it reaches the whole process group, which is what
+// "close this pane" means.  `waitpid` is both the reap and the "is it
+// still running" question, told apart by its options; `tcgetpgrp` is
+// the foreground group; and `poll` with nothing in it is how
+// `terminate` spends its grace period without reading a clock.  Every
+// call site below discharges `[ffi]`, which is what keeps this module's
+// public rows at the `[io]` its prose describes.
+@ffi(library = "c", symbol = "kill")
+fn c_kill(pid: i32, sig: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "killpg")
+fn c_killpg(pgrp: i32, sig: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "waitpid")
+fn c_waitpid(pid: i32, status: Int, options: i32) -> i32 [io, ffi]
+
+// `waitid` is a second wait call and not a spelling of the first.
+//
+// It takes a `siginfo_t` and an `idtype` instead of a status int, and
+// it is the only one of the two that accepts `WNOWAIT`: asked for
+// `WNOWAIT`, `waitpid` answers `EINVAL` on Linux, which is how
+// `is_running` came to be built on this one.
+@ffi(library = "c", symbol = "waitid")
+fn c_waitid(idtype: i32, id: i32, info: Int, options: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "tcgetpgrp")
+fn c_tcgetpgrp(fd: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "poll")
+fn c_poll(fds: Int, nfds: Int, timeout: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "__errno_location")
+fn c_errno_location() -> Int [io, ffi]
+
+fn errno_now() -> Int [io]
+    var e = 0
+    unsafe_discharge [ffi]
+        e = ptr.read_i32(c_errno_location())
+    e
+
+// `waitpid`'s and `waitid`'s options, and both are load-bearing.
+//
+// `WNOHANG` is the difference between "has it ended" and a wait that
+// blocks a whole multiplexer; `WNOWAIT` is the difference between
+// asking and REAPING — it leaves the child waitable, so `is_running`
+// answers without consuming the status that `wait` is going to read.
+// `WEXITED` is `waitid`'s "I am asking about exits"; its `WSTOPPED` is
+// deliberately NOT set, so that the question has the same answer as a
+// `try_wait` beside it.
+let w_nohang = 1
+let w_exited = 4
+let w_nowait = 0x01000000
+
+// `waitid`'s first argument for "the pid in the second".
+let p_pid = 1
+
+// One `siginfo_t`, and where in it `waitid` puts the child's pid.
+//
+// The struct is 128 bytes and begins `si_signo`, `si_errno`,
+// `si_code` and one word of padding; for a `SIGCHLD` the union that
+// follows opens with `si_pid`, which is 16 bytes in — and which
+// `waitid` leaves zero when there is nothing to report.
+let siginfo_bytes = 128
+let si_pid_at     = 16
+
+// The one errno the grace period retries rather than cutting short, and
+// the one that means there is nothing left to wait for.
+let eintr  = 4
+let echild = 10
+
+// A `waitpid` status word, decoded.
+//
+// `wait(2)` packs three answers into one int and the low seven bits say
+// which: all ones is STOPPED (the signal in the next byte up), zero is
+// exited (the code in the next byte up), and anything else is the
+// signal that killed it, with the core-dump bit in the top bit of the
+// low byte.  The three stay three values all the way out of the
+// package; `ptymodel.shell_status` is the one place they are folded.
+fn exit_of_status(raw: Int) -> ptymodel.PtyExit
+    let low = raw & 0x7f
+    // cov: skip — no wait here passes WUNTRACED or WSTOPPED, so the
+    // stopped shape cannot come back from a `waitpid` this package
+    // makes: `PtyStopped` is a value a caller may match on and not
+    // one a wait answers.  Named in the CHANGELOG under Known.
+    if low == 0x7f
+        ptymodel.PtyStopped((raw >> 8) & 0xff)
+    else if low != 0
+        ptymodel.PtySignalled(low, (raw & 0x80) != 0)
+    else
+        ptymodel.PtyExited((raw >> 8) & 0xff)
+
+// One `waitpid`, with whichever options the caller above needs.
+//
+// The status word is a raw int, so it comes back through an allocation
+// and `ptr.read_i32` — and the allocation is freed on every path,
+// including both refusals, because a pump calls this once per pane per
+// tick and a leak here is a leak per tick.
+fn reap(c: ptymodel.PtyChild, options: Int) -> Result<?ptymodel.PtyExit, ptymodel.PtyError> [io]
+    let slot = ptr.alloc(4)
+    var rc = -1
+    unsafe_discharge [ffi]
+        rc = c_waitpid(c.pid as i32, slot, options)
+    if rc == 0
+        // Still running: what a `WNOHANG` call answers instead of
+        // blocking, and it is not an error.
+        ptr.free(slot)
+        Ok(None)
+    else if rc < 0
+        let failure = errno_now()
+        ptr.free(slot)
+        if failure == echild
+            // `ECHILD`: reaped already, so there is no status left to
+            // answer with.  Named rather than reported as "still
+            // running", which would leave a caller waiting forever.
+            Err(ptymodel.PtyChildGone(c.pid))
+        else
+            // cov: skip — `waitpid` has one errno left for a pid
+            // this package owns and options it passes, and that is
+            // `ECHILD` above; `EINVAL` is for options it never
+            // passes and `EFAULT` for a status word it allocates.
+            Err(ptymodel.PtyWaitFailed(failure))
+    else
+        let raw = ptr.read_i32(slot)
+        ptr.free(slot)
+        Ok(Some(exit_of_status(raw)))
+
+// Whether a state change is pending for the child, WITHOUT reaping it.
+//
+// `waitid` and not `waitpid`: `WNOWAIT` is a `waitid` option, and
+// `waitpid` refuses it with `EINVAL` — a refusal that looks exactly
+// like "the child is gone" from a caller that only reads the return
+// code, which is why this question has a call of its own rather than a
+// fourth option passed to `reap`.
+//
+// `WNOWAIT` leaves the child waitable, so the status `wait` is going
+// to read is still there afterwards, and `WEXITED` without `WSTOPPED`
+// keeps the answer the same as `try_wait`'s.
+//
+// `waitid` returns zero whether or not anything happened: the answer
+// is in `si_pid`, which is zero when nothing has.
+fn ended_yet(c: ptymodel.PtyChild) -> Result<Bool, ptymodel.PtyError> [io]
+    let info = ptr.alloc(siginfo_bytes)
+    var rc = 0
+    var failure = 0
+    var again = true
+    while again
+        unsafe_discharge [ffi]
+            rc = c_waitid(p_pid, c.pid as i32, info,
+                          w_exited | w_nohang | w_nowait)
+        again = false
+        if rc < 0
+            failure = errno_now()
+            if failure == eintr
+                // cov: skip — `WNOHANG` is what makes this call
+                // answer without blocking, so a signal would have to
+                // land inside the syscall itself rather than in a
+                // wait; the suite's signals interrupt the blocked
+                // reads and waits and cannot make this one answer
+                // `EINTR` dependably.
+                again = true
+    if rc < 0
+        ptr.free(info)
+        if failure == echild
+            // Reaped already: there is nothing left to be running.
+            Err(ptymodel.PtyChildGone(c.pid))
+        else
+            Err(ptymodel.PtyWaitFailed(failure))
+    else
+        let who = ptr.read_i32(info + si_pid_at)
+        ptr.free(info)
+        Ok(who != 0)
+
 // Has the child ended?  Answers without waiting.
 //
 // `Ok(None)` is "still running" and is not an error.  `Ok(Some(e))`
@@ -46,7 +221,9 @@ use ptymodel
 //     ptychild.try_wait(c)
 // ```
 pub fn try_wait(c: ptymodel.PtyChild) -> Result<?ptymodel.PtyExit, ptymodel.PtyError> [io]
-    todo("pty-nv.ptychild.try_wait")
+    // `WNOHANG` is the whole difference from `wait`: the answer comes
+    // back now, and `Ok(None)` is a child that has not finished.
+    reap(c, w_nohang)
 
 // Wait for the child to end, and reap it.
 //
@@ -61,7 +238,17 @@ pub fn try_wait(c: ptymodel.PtyChild) -> Result<?ptymodel.PtyExit, ptymodel.PtyE
 //     ptychild.wait(c)
 // ```
 pub fn wait(c: ptymodel.PtyChild) -> Result<ptymodel.PtyExit, ptymodel.PtyError> [io]
-    todo("pty-nv.ptychild.wait")
+    match reap(c, 0)
+        Ok(Some(e)) => Ok(e)
+        // Unreachable without `WNOHANG` — a blocking `waitpid`
+        // answers the pid or refuses, and never zero — but the arm has
+        // to say something, and "there is nothing left to wait for" is
+        // the closest true thing to a zero.
+        // cov: skip — unreachable without `WNOHANG`, as the comment
+        // above says: a blocking `waitpid` answers a pid or refuses,
+        // and the arm still has to say something.
+        Ok(None)    => Err(ptymodel.PtyChildGone(c.pid))
+        Err(e)      => Err(e)
 
 // Whether the child is still running.
 //
@@ -76,7 +263,12 @@ pub fn wait(c: ptymodel.PtyChild) -> Result<ptymodel.PtyExit, ptymodel.PtyError>
 //     ptychild.is_running(c)
 // ```
 pub fn is_running(c: ptymodel.PtyChild) -> Bool [io]
-    todo("pty-nv.ptychild.is_running")
+    match ended_yet(c)
+        Ok(false) => true
+        Ok(true)  => false
+        // Already reaped, or not waitable at all: not running.  The
+        // question has a boolean answer and this is it.
+        Err(_)    => false
 
 // Send a signal to the child process alone.
 //
@@ -92,7 +284,13 @@ pub fn is_running(c: ptymodel.PtyChild) -> Bool [io]
 //     ptychild.signal(c, PTY_SIGCONT)
 // ```
 pub fn signal(c: ptymodel.PtyChild, sig: Int) -> ?ptymodel.PtyError [io]
-    todo("pty-nv.ptychild.signal")
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_kill(c.pid as i32, sig as i32)
+    if rc == 0
+        None
+    else
+        Some(ptymodel.PtySignalFailed(errno_now()))
 
 // Send a signal to the child's whole process group.
 //
@@ -108,7 +306,16 @@ pub fn signal(c: ptymodel.PtyChild, sig: Int) -> ?ptymodel.PtyError [io]
 //     ptychild.signal_group(c, PTY_SIGINT)
 // ```
 pub fn signal_group(c: ptymodel.PtyChild, sig: Int) -> ?ptymodel.PtyError [io]
-    todo("pty-nv.ptychild.signal_group")
+    // `killpg` and not `kill`: the negative-pid spelling `kill(-pgid)`
+    // is the same syscall with a sign a reader has to notice, and this
+    // one says which set it reaches.
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_killpg(c.pgid as i32, sig as i32)
+    if rc == 0
+        None
+    else
+        Some(ptymodel.PtySignalFailed(errno_now()))
 
 // Hang up: SIGHUP to the process group.
 //
@@ -124,7 +331,7 @@ pub fn signal_group(c: ptymodel.PtyChild, sig: Int) -> ?ptymodel.PtyError [io]
 //     ptychild.hangup(c)
 // ```
 pub fn hangup(c: ptymodel.PtyChild) -> ?ptymodel.PtyError [io]
-    todo("pty-nv.ptychild.hangup")
+    signal_group(c, ptymodel.PTY_SIGHUP)
 
 // Terminate, then kill: SIGTERM to the group, then SIGKILL to whatever
 // is still there after `grace_ms`.
@@ -146,7 +353,35 @@ pub fn hangup(c: ptymodel.PtyChild) -> ?ptymodel.PtyError [io]
 // ```
 pub fn terminate(c: ptymodel.PtyChild,
                  grace_ms: Int) -> Result<ptymodel.PtyExit, ptymodel.PtyError> [io]
-    todo("pty-nv.ptychild.terminate")
+    // The polite one first, and its refusal is not reported: a group
+    // that is already gone is a child that has already ended, and the
+    // reap below is about to say so.
+    let _ = signal_group(c, ptymodel.PTY_SIGTERM)
+
+    // The grace period is a poll with an EMPTY set — no descriptors,
+    // just the deadline — so the kernel does the sleeping and no clock
+    // is read anywhere in this package.  An interrupted wait is
+    // retried rather than cutting the grace short, the same answer
+    // `ptypoll.wait_ready` gives.
+    var again = true
+    while again
+        var rc = 0
+        unsafe_discharge [ffi]
+            rc = c_poll(0, 0, grace_ms as i32)
+        again = rc < 0 and errno_now() == eintr
+
+    match reap(c, w_nohang)
+        Ok(Some(e)) =>
+            // It took the polite one.
+            Ok(e)
+        Ok(None)    =>
+            // Still there after the whole grace period, so the last
+            // resort: uncatchable, and the reap that follows cannot
+            // block for long.
+            let _ = signal_group(c, ptymodel.PTY_SIGKILL)
+            wait(c)
+        Err(e)      =>
+            Err(e)
 
 // The child's process id.
 //
@@ -158,7 +393,7 @@ pub fn terminate(c: ptymodel.PtyChild,
 //     ptychild.pid_of(c)
 // ```
 pub fn pid_of(c: ptymodel.PtyChild) -> Int []
-    todo("pty-nv.ptychild.pid_of")
+    c.pid
 
 // The child's process group id.
 //
@@ -170,7 +405,7 @@ pub fn pid_of(c: ptymodel.PtyChild) -> Int []
 //     ptychild.pgid_of(c)
 // ```
 pub fn pgid_of(c: ptymodel.PtyChild) -> Int []
-    todo("pty-nv.ptychild.pgid_of")
+    c.pgid
 
 // The process group currently in the FOREGROUND on a master — which
 // is to say, what the user is actually typing at.
@@ -189,4 +424,14 @@ pub fn pgid_of(c: ptymodel.PtyChild) -> Int []
 //     ptychild.foreground_group(m)
 // ```
 pub fn foreground_group(m: ptymodel.PtyMaster) -> Result<Int, ptymodel.PtyError> [io]
-    todo("pty-nv.ptychild.foreground_group")
+    var g = -1
+    unsafe_discharge [ffi]
+        g = c_tcgetpgrp(m.fd as i32)
+    if g < 0
+        // `ENOTTY` when the descriptor is not a terminal and `EBADF`
+        // when it is closed, which the interface names with one
+        // variant because they are one thing to a caller: this
+        // descriptor is not a pty.
+        Err(ptymodel.PtyNotAPty(m.fd))
+    else
+        Ok(g)

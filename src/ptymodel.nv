@@ -1,7 +1,5 @@
 // ptymodel.nv — the values a pty is made of.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A PSEUDOTERMINAL IS A PAIR OF DESCRIPTORS THAT PRETEND TO BE A
 // SERIAL LINE.  The kernel gives out a master and a slave; a program
 // reading the master sees what a program writing the slave wrote, and
@@ -210,7 +208,18 @@ pub enum PtyError
 // ```
 impl Error for PtyError
     fn message(self) -> Str
-        todo("pty-nv.ptymodel.message")
+        match self
+            PtyOpenFailed(e)         => "no pty could be opened: errno " + str.from_int(e)
+            PtySpawnFailed(e)        => "the fork refused: errno " + str.from_int(e)
+            PtyExecFailed(p, e)      => "could not start " + p + ": errno " + str.from_int(e)
+            PtyReadFailed(e)         => "the read off the master refused: errno " + str.from_int(e)
+            PtyWriteFailed(e)        => "the write to the master refused: errno " + str.from_int(e)
+            PtyResizeFailed(e)       => "the window-size ioctl refused: errno " + str.from_int(e)
+            PtySignalFailed(e)       => "the signal could not be delivered: errno " + str.from_int(e)
+            PtyWaitFailed(e)         => "the wait refused: errno " + str.from_int(e)
+            PtyChildGone(pid)        => "child " + str.from_int(pid) + " has already been reaped"
+            PtyNotAPty(fd)           => "descriptor " + str.from_int(fd) + " is not a pty"
+            PtyIndexOutOfRange(i, n) => "index " + str.from_int(i) + " is past the end of a set of " + str.from_int(n)
 
 // ── The signals a terminal program actually sends ──────────────────
 //
@@ -254,7 +263,14 @@ pub const PTY_SIGWINCH = 28
 //     ptymodel.shell_status(e)
 // ```
 pub fn shell_status(e: PtyExit) -> Int []
-    todo("pty-nv.ptymodel.shell_status")
+    match e
+        // The code the program chose, unchanged.
+        PtyExited(code)      => code
+        // A stopped child folds the same way, because a shell that
+        // reports one at all reports it as 128 plus the signal — the
+        // same arithmetic for the same reason: `$?` is one byte.
+        PtySignalled(sig, _) => 128 + sig
+        PtyStopped(sig)      => 128 + sig
 
 // Whether an exit means the child is gone, as opposed to stopped.
 //
@@ -269,7 +285,10 @@ pub fn shell_status(e: PtyExit) -> Int []
 //     ptymodel.exit_is_final(e)
 // ```
 pub fn exit_is_final(e: PtyExit) -> Bool []
-    todo("pty-nv.ptymodel.exit_is_final")
+    match e
+        PtyExited(_)       => true
+        PtySignalled(_, _) => true
+        PtyStopped(_)      => false
 
 // A default spawn size: 24 rows by 80 columns, the same fallback
 // `screen` and `tmux` use.
@@ -281,4 +300,4 @@ pub fn exit_is_final(e: PtyExit) -> Bool []
 //     ptymodel.default_spawn_size()
 // ```
 pub fn default_spawn_size() -> tiosize.TioWinSize []
-    todo("pty-nv.ptymodel.default_spawn_size")
+    tiosize.win_size(24, 80)

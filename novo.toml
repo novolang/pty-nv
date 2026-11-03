@@ -1,15 +1,10 @@
 [package]
 name        = "pty-nv"
-version     = "0.0.3"
-description = "Pseudoterminals as values: open a pair, spawn a child on the slave with an argv rather than a command string, read and write the master in chunks, resize so the kernel raises SIGWINCH in the child's process group, signal the group rather than the leader, and wait with an exit status that outlives the descriptor.  The readiness loop a multiplexer runs over many ptys, with no cap on how many.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "Pseudoterminals as values: open a pair, spawn a child on the slave with an argv rather than a command string, read and write the master in chunks, resize so the kernel raises SIGWINCH in the child's process group, signal the group rather than the leader, and wait with an exit status that outlives the descriptor.  The readiness loop a multiplexer runs over many ptys, with no cap on how many."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `host`, and `[io]` is the whole of it.  The plan's row for this
 # package reads `[io, proc]`; `proc` IS NOT AN EFFECT — the labels an
@@ -30,7 +25,7 @@ category    = "terminal"
 tags        = ["pty", "pseudoterminal", "forkpty", "terminal", "multiplexer", "subprocess", "sigwinch", "winsize"]
 repository  = "https://github.com/novolang/pty-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -47,7 +42,13 @@ novo        = ">= 0.8.9"
 # rule, and this is the case it is for.
 #
 # A SIBLING PATH while the two are developed together; a published
-# package depends on published packages, so this converts to
-# `termios-nv = "^0.0.1"` before the first publish and `novo pkg
-# publish` refuses the path until it does.
-termios-nv = "^0.0.3"
+# package depends on published packages, so this converts back to the
+# range below before the first publish and `novo pkg publish` refuses
+# the path until it does.  THE RANGE TO RESTORE IS `^0.1.0`, not the
+# `^0.0.3` this line used to hold: termios-nv landed at 0.1.0 next door
+# and a caret range on a `0.0.x` version admits exactly that one
+# release, so the old range cannot see the implementation this package
+# is built on.
+#
+# termios-nv = "^0.1.0"
+termios-nv = { path = "../termios-nv" }

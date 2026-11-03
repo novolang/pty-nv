@@ -1,8 +1,6 @@
 // ptypoll.nv — waiting on many ptys at once, which is what a
 // multiplexer is.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE SET IS THE CALLER'S AND HAS NO CEILING.  A poll that caps at
 // sixteen descriptors and silently drops the rest is a multiplexer
 // whose seventeenth pane never updates — and nothing reports it,
@@ -57,6 +55,55 @@ pub struct PtyReady
     // gets its tick.
     timed_out: Bool
 
+// ── The platform, and the private helpers ────────────────────────────
+
+// The one libc entry point this module needs, plus the errno lookup.
+//
+// `poll` takes an array of `struct pollfd` — a descriptor, an event
+// mask and a result mask — so the array is a `Bytes` and each entry is
+// reached by offset rather than by a field access.
+@ffi(library = "c", symbol = "poll")
+fn c_poll(fds: Int, nfds: Int, timeout: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "__errno_location")
+fn c_errno_location() -> Int [io, ffi]
+
+fn errno_now() -> Int [io]
+    var e = 0
+    unsafe_discharge [ffi]
+        e = ptr.read_i32(c_errno_location())
+    e
+
+// One entry of the array `poll` reads and writes:
+//
+//     struct pollfd { int fd; short events; short revents; };
+//
+// Eight bytes on every platform this package builds for.  `events` is
+// what the caller asks about and `revents` is what the kernel answers;
+// the pair sits in one 32-bit word at offset four, so the entry is
+// written as `fd`, then `events` with `revents` zeroed by the same
+// store.
+let pollfd_bytes    = 8
+let poll_events_at  = 4
+let poll_revents_at = 6
+
+// The four result bits this package reads.
+//
+// `POLLIN` is bytes to read.  `POLLHUP` is the other end gone: on a
+// pty that is the child's last copy of the slave closed, which is the
+// pump's cue to reap.  `POLLERR` is an error condition the kernel
+// reports without being asked for, and it is permanent in the same way
+// a hangup is — so it is folded in with it rather than left to spin.
+// `POLLNVAL` is a descriptor that is not open at all, which is a bug
+// in the caller's set and named as one.
+let pollin   = 0x001
+let pollerr  = 0x008
+let pollhup  = 0x010
+let pollnval = 0x020
+
+// The one errno the wait retries rather than reporting.
+let eintr = 4
+
 // A set over some masters, with no extra descriptor.
 //
 // ```novo
@@ -67,7 +114,7 @@ pub struct PtyReady
 //     ptypoll.poll_set(ms)
 // ```
 pub fn poll_set(masters: [ptymodel.PtyMaster]) -> PtyPollSet []
-    todo("pty-nv.ptypoll.poll_set")
+    PtyPollSet { masters: masters, extra_fd: 0 - 1 }
 
 // The same set with a non-pty descriptor added, so that it wakes the
 // loop too.
@@ -83,7 +130,7 @@ pub fn poll_set(masters: [ptymodel.PtyMaster]) -> PtyPollSet []
 //     ptypoll.with_extra(s, fd)
 // ```
 pub fn with_extra(s: PtyPollSet, fd: Int) -> PtyPollSet []
-    todo("pty-nv.ptypoll.with_extra")
+    PtyPollSet { masters: s.masters, extra_fd: fd }
 
 // How many masters are in the set.
 //
@@ -94,7 +141,7 @@ pub fn with_extra(s: PtyPollSet, fd: Int) -> PtyPollSet []
 //     ptypoll.set_len(s)
 // ```
 pub fn set_len(s: PtyPollSet) -> Int []
-    todo("pty-nv.ptypoll.set_len")
+    list.len(s.masters)
 
 // The same set with one master removed.
 //
@@ -109,7 +156,18 @@ pub fn set_len(s: PtyPollSet) -> Int []
 //     ptypoll.drop_at(s, i)
 // ```
 pub fn drop_at(s: PtyPollSet, i: Int) -> Result<PtyPollSet, ptymodel.PtyError> []
-    todo("pty-nv.ptypoll.drop_at")
+    let n = list.len(s.masters)
+    if i < 0 or i >= n
+        // The index AND the length: a pump that dropped the wrong
+        // pane from two lists at once needs both numbers to see which
+        // one it was out by.
+        Err(ptymodel.PtyIndexOutOfRange(i, n))
+    else
+        // A new list rather than a splice: the set is a value, so the
+        // caller's own copy of the larger one is untouched.
+        Ok(PtyPollSet {
+            masters: list.concat(list.take(s.masters, i), list.drop(s.masters, i + 1)),
+            extra_fd: s.extra_fd })
 
 // The master at an index, for a caller acting on what `PtyReady` named.
 //
@@ -121,7 +179,11 @@ pub fn drop_at(s: PtyPollSet, i: Int) -> Result<PtyPollSet, ptymodel.PtyError> [
 //     ptypoll.master_at(s, i)
 // ```
 pub fn master_at(s: PtyPollSet, i: Int) -> Result<ptymodel.PtyMaster, ptymodel.PtyError> []
-    todo("pty-nv.ptypoll.master_at")
+    let n = list.len(s.masters)
+    if i < 0 or i >= n
+        Err(ptymodel.PtyIndexOutOfRange(i, n))
+    else
+        Ok(s.masters[i])
 
 // Wait until something in the set is ready, or the deadline passes.
 //
@@ -140,7 +202,93 @@ pub fn master_at(s: PtyPollSet, i: Int) -> Result<ptymodel.PtyMaster, ptymodel.P
 //     ptypoll.wait_ready(s, 100)
 // ```
 pub fn wait_ready(s: PtyPollSet, timeout_ms: Int) -> Result<PtyReady, ptymodel.PtyError> [io]
-    todo("pty-nv.ptypoll.wait_ready")
+    let n = list.len(s.masters)
+    let has_extra = s.extra_fd >= 0
+    var count = n
+    if has_extra
+        count = n + 1
+
+    // The array `poll` fills.  One spare entry when the set is empty,
+    // because an empty set is a legitimate call — the deadline with no
+    // descriptors in it is how a pump gets a tick — and `poll` may
+    // still be looking at the address.
+    var table = bytes.zeros(pollfd_bytes * (count + 1))
+    for i in 0..n
+        // The address is taken again after every write: a `Bytes` is
+        // copied when it is written, and the pointer from before the
+        // copy would be the old buffer.
+        table = bytes.set_u32_le(table, i * pollfd_bytes, s.masters[i].fd)
+        table = bytes.set_u32_le(table, i * pollfd_bytes + poll_events_at, pollin)
+    if has_extra
+        table = bytes.set_u32_le(table, n * pollfd_bytes, s.extra_fd)
+        table = bytes.set_u32_le(table, n * pollfd_bytes + poll_events_at, pollin)
+
+    // The deadline `poll` is given, which is the doc block's promise
+    // and not the caller's number passed through.  `poll` reads `-1`
+    // as "no deadline" and refuses every other negative with `EINVAL`,
+    // and a caller who wrote `-1` in one place and computed their way
+    // to `-500` in another means the same thing twice: wait.  The
+    // clamp is what makes the sentence above true of every negative
+    // rather than of one value.
+    var deadline = timeout_ms
+    if deadline < 0
+        deadline = 0 - 1
+
+    // Interrupted waits are retried, so a signal that arrives while a
+    // multiplexer is blocked does not surface as a failure the caller
+    // has to special-case on every tick.
+    var rc = -1
+    var failure = 0
+    var again = true
+    while again
+        unsafe_discharge [ffi]
+            rc = c_poll(bytes.data_addr(table), count, deadline as i32)
+        again = false
+        if rc < 0
+            failure = errno_now()
+            if failure == eintr
+                again = true
+    if rc < 0
+        // cov: skip — `poll` refuses with `EINVAL` for a negative
+        // timeout other than `-1`, which is folded into `-1` above,
+        // and for an `nfds` above the descriptor limit, which a set
+        // of masters a caller holds open cannot reach.
+        return Err(ptymodel.PtyWaitFailed(failure))
+
+    var readable: [Int] = []
+    var hungup: [Int] = []
+    var closed_at = 0 - 1
+    var j = 0
+    while j < n
+        let revents = ptr.read_u16(bytes.data_addr(table) + j * pollfd_bytes + poll_revents_at)
+        if (revents & pollnval) != 0
+            closed_at = j
+        if (revents & pollin) != 0
+            // Bytes to read.  A descriptor can be in both lists at
+            // once: POLLIN and POLLHUP arrive together when the child
+            // exited with a last line still in the buffer, and the
+            // pump reads that line and then reaps.
+            readable = list.concat(readable, [j])
+        if (revents & pollhup) != 0 or (revents & pollerr) != 0
+            hungup = list.concat(hungup, [j])
+        j = j + 1
+
+    var extra_ready = false
+    if has_extra
+        let revents = ptr.read_u16(bytes.data_addr(table) + n * pollfd_bytes + poll_revents_at)
+        extra_ready = revents != 0
+
+    if closed_at >= 0
+        // A descriptor in the set is not open.  Answered rather than
+        // reported as "nothing happened", which is what a pump would
+        // spin on forever.
+        Err(ptymodel.PtyNotAPty(s.masters[closed_at].fd))
+    else
+        Ok(PtyReady {
+            readable: readable,
+            hungup: hungup,
+            extra_ready: extra_ready,
+            timed_out: rc == 0 })
 
 // Whether the master at an index has bytes to read.
 //
@@ -151,7 +299,7 @@ pub fn wait_ready(s: PtyPollSet, timeout_ms: Int) -> Result<PtyReady, ptymodel.P
 //     ptypoll.is_readable(r, i)
 // ```
 pub fn is_readable(r: PtyReady, i: Int) -> Bool []
-    todo("pty-nv.ptypoll.is_readable")
+    list.contains(r.readable, i)
 
 // Whether the master at an index has hung up.
 //
@@ -165,7 +313,7 @@ pub fn is_readable(r: PtyReady, i: Int) -> Bool []
 //     ptypoll.is_hungup(r, i)
 // ```
 pub fn is_hungup(r: PtyReady, i: Int) -> Bool []
-    todo("pty-nv.ptypoll.is_hungup")
+    list.contains(r.hungup, i)
 
 // Whether anything at all is ready.
 //
@@ -179,4 +327,4 @@ pub fn is_hungup(r: PtyReady, i: Int) -> Bool []
 //     ptypoll.anything_ready(r)
 // ```
 pub fn anything_ready(r: PtyReady) -> Bool []
-    todo("pty-nv.ptypoll.anything_ready")
+    list.len(r.readable) > 0 or list.len(r.hungup) > 0 or r.extra_ready
