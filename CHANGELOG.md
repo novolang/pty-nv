@@ -116,6 +116,8 @@ every other negative with `EINVAL` and a caller who computed their way to
   `exit_is_final`, or matches the three cases of the enum.  Filed as
   `novo/language/a-method-call-on-an-arm-binding-of-a-module-qualified-local-fn-is-an-ice`.
 
+This release requires novo 0.23.0 or later.
+
 ## 0.0.3 — 2026-09-28
 
 The dependency ranges move to the dependencies' current releases.  A

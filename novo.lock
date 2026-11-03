@@ -4,16 +4,19 @@
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.2.3"
-version = "0.2.3"
-hash = "d1a3e67eff935f407c9ff81a9705129156e967a8430bd7670f19a0531c9f2ff6"
+version = "0.2.4"
+hash = "7d5b07a3db35f9fd2ea04e70c07452d0c8465ff8a6617eee3a3ae6dd0b8141af"
 
 [keymap-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.2.1"
-version = "0.2.1"
-hash = "6ed15e4fd098e28e0061220cea2b2e767cacfb76ec5d12098ff84082e3f36ec8"
+version = "0.2.2"
+hash = "75c5027c2c67b079717988a57460deb58b88672d6fda5274ebb6c15fbf19acd6"
 
 [termios-nv]
-source = "path"
-path = "../termios-nv"
+source = "registry"
+url = "https://registry.novo-lang.org"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "3cea03f07214268619a7a6b5954e830c62c82a9bc7cd171ddcb39e1b7e369d22"
