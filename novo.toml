@@ -41,14 +41,7 @@ novo        = ">= 0.23.0"
 # `docs/publishing.md` § Public type names are globally unique is the
 # rule, and this is the case it is for.
 #
-# A SIBLING PATH while the two are developed together; a published
-# package depends on published packages, so this converts back to the
-# range below before the first publish and `novo pkg publish` refuses
-# the path until it does.  THE RANGE TO RESTORE IS `^0.1.0`, not the
-# `^0.0.3` this line used to hold: termios-nv landed at 0.1.0 next door
-# and a caret range on a `0.0.x` version admits exactly that one
-# release, so the old range cannot see the implementation this package
-# is built on.
-#
-# termios-nv = "^0.1.0"
+# The range is `^0.1.0`: a caret range on a `0.0.x` version admits exactly
+# that one release, so the older `^0.0.3` could not see termios-nv's
+# implementation.
 termios-nv = "^0.1.0"
