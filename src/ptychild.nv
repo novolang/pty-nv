@@ -115,10 +115,6 @@ let echild = 10
 // package; `ptymodel.shell_status` is the one place they are folded.
 fn exit_of_status(raw: Int) -> ptymodel.PtyExit
     let low = raw & 0x7f
-    // cov: skip — no wait here passes WUNTRACED or WSTOPPED, so the
-    // stopped shape cannot come back from a `waitpid` this package
-    // makes: `PtyStopped` is a value a caller may match on and not
-    // one a wait answers.  Named in the CHANGELOG under Known.
     if low == 0x7f
         ptymodel.PtyStopped((raw >> 8) & 0xff)
     else if low != 0
@@ -151,10 +147,9 @@ fn reap(c: ptymodel.PtyChild, options: Int) -> Result<?ptymodel.PtyExit, ptymode
             // running", which would leave a caller waiting forever.
             Err(ptymodel.PtyChildGone(c.pid))
         else
-            // cov: skip — `waitpid` has one errno left for a pid
-            // this package owns and options it passes, and that is
-            // `ECHILD` above; `EINVAL` is for options it never
-            // passes and `EFAULT` for a status word it allocates.
+            // Every other refusal, carried with its errno: `ESRCH` for
+            // the one pid the kernel will not look up, `EINVAL` for
+            // options this package never passes.
             Err(ptymodel.PtyWaitFailed(failure))
     else
         let raw = ptr.read_i32(slot)
@@ -188,12 +183,11 @@ fn ended_yet(c: ptymodel.PtyChild) -> Result<Bool, ptymodel.PtyError> [io]
         if rc < 0
             failure = errno_now()
             if failure == eintr
-                // cov: skip — `WNOHANG` is what makes this call
-                // answer without blocking, so a signal would have to
-                // land inside the syscall itself rather than in a
-                // wait; the suite's signals interrupt the blocked
-                // reads and waits and cannot make this one answer
-                // `EINTR` dependably.
+                // cov: skip — `WNOHANG` is what makes this call answer
+                // without sleeping, and a system call that never sleeps
+                // has no point at which a signal could interrupt it, so
+                // `waitid` does not answer `EINTR` here.  The retry is for
+                // the shape of the call, as the one in `reap` is not.
                 again = true
     if rc < 0
         ptr.free(info)
@@ -245,8 +239,8 @@ pub fn wait(c: ptymodel.PtyChild) -> Result<ptymodel.PtyExit, ptymodel.PtyError>
         // to say something, and "there is nothing left to wait for" is
         // the closest true thing to a zero.
         // cov: skip — unreachable without `WNOHANG`, as the comment
-        // above says: a blocking `waitpid` answers a pid or refuses,
-        // and the arm still has to say something.
+        // above says: a blocking `waitpid` answers a pid or refuses
+        // and never zero, and the match has to be total.
         Ok(None)    => Err(ptymodel.PtyChildGone(c.pid))
         Err(e)      => Err(e)
 

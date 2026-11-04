@@ -249,10 +249,9 @@ pub fn wait_ready(s: PtyPollSet, timeout_ms: Int) -> Result<PtyReady, ptymodel.P
             if failure == eintr
                 again = true
     if rc < 0
-        // cov: skip — `poll` refuses with `EINVAL` for a negative
-        // timeout other than `-1`, which is folded into `-1` above,
-        // and for an `nfds` above the descriptor limit, which a set
-        // of masters a caller holds open cannot reach.
+        // `poll` refuses a negative timeout other than `-1` with `EINVAL`,
+        // which the fold above rules out, and so it does a table longer
+        // than the descriptor limit.
         return Err(ptymodel.PtyWaitFailed(failure))
 
     var readable: [Int] = []

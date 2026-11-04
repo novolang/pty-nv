@@ -110,9 +110,6 @@ fn c_underscore_exit(code: i32) -> i32 [io, ffi]
 @ffi(library = "c", symbol = "__errno_location")
 fn c_errno_location() -> Int [io, ffi]
 
-// cov: skip — every caller of this one is a refusal or a line of
-// the child's half of the fork, and neither runs on a machine whose
-// calls succeed; the refusals are marked one by one below.
 fn errno_now() -> Int [io]
     var e = 0
     unsafe_discharge [ffi]
@@ -220,18 +217,9 @@ fn envp_of(vars: [ptymodel.PtyEnvVar]) -> Int [io]
 // with an empty name.
 fn base_name(path: Str) -> Str
     let parts = str.split(path, "/")
-    let n = list.len(parts)
-    if n > 0
-        let last = parts[n - 1]
-        if str.len(last) > 0
-            last
-        else
-            path
-    // cov: skip — `str.split` answers at least one part whatever the
-    // path is, the empty one included, so the list above is never
-    // empty and this arm cannot be the one that answers; it stays
-    // because the accessor before it would index an empty list
-    // without it.
+    let last = list.get(parts, list.len(parts) - 1, "")
+    if str.len(last) > 0
+        last
     else
         path
 
@@ -242,8 +230,10 @@ fn base_name(path: Str) -> Str
 // spelling.  The argv the program itself sees keeps the dash — it is
 // what the program reads to learn it is a login shell — and only the
 // lookup name loses it.
-// cov: skip — only `child_run` asks, and it asks in the forked
-// child, whose counters the exec replaces; see the marker there.
+//
+// Worked out by the parent, before the fork, and handed to the child as
+// a string: the child's counters never reach the report, and nothing in
+// this answer needs the child to compute it.
 fn lookup_name(argv0: Str) -> Str
     if str.starts_with(argv0, "-")
         str.slice(argv0, 1, str.len(argv0))
@@ -256,8 +246,13 @@ fn lookup_name(argv0: Str) -> Str
 // Never returns.  The 127 is the conventional exit a failed exec ends
 // with; the pipe is what makes the errno visible, and it is written
 // before any wait, so the parent's two answers never race.
-// cov: skip — runs only in the forked child, on the way to `_exit`,
-// and what it writes is the errno the parent reads off the pipe.
+// cov: skip — runs only in the forked child, on the way to `_exit`, in a
+// process whose counters never reach the parent's report.  What it writes
+// is the errno the parent reads off the pipe, and the parent's half is
+// tested: a program that is missing, a program that may not run, and a
+// directory that cannot be entered each come back as `PtyExecFailed`
+// carrying the errno of the call that was refused
+// (tests/pty_nv_fault_tests.nv).
 fn child_fail(err_fd: Int, why: Int) -> Int [io]
     let slot = ptr.alloc(4)
     ptr.write_i32(slot, why)
@@ -276,11 +271,15 @@ fn child_fail(err_fd: Int, why: Int) -> Int [io]
 // between `fork` and the `execvpe` below, in a process whose address
 // space the exec replaces before any counter could be written and
 // which `_exit` leaves without a flush on the refusal path.  The
-// parent's half of the same fork is covered, and the child's half is
-// exercised by every spawn in the suite — the report is what cannot
-// be had.
+// parent's half of the same fork is covered, and what the child's half
+// does is tested from outside, step by step, in
+// tests/pty_nv_fault_tests.nv: the session and process group it leads,
+// the controlling terminal it holds, the slave as all three standard
+// streams and the master not at all, a signal the parent ignored handled
+// by default, the directory it starts in, and the program it finds
+// with the login dash taken off its name.  Only the report cannot be had.
 fn child_run(slave_fd: Int, master_fd: Int, err_fd: Int, read_end: Int, req: ptymodel.PtySpawn,
-             argv: Int, envp: Int) -> Int [io]
+             program: Str, argv: Int, envp: Int) -> Int [io]
     // The parent's end of the handshake goes first: a child still
     // holding it would keep the parent's read from answering zero at
     // the exec, and the parent would sit there until the child exited.
@@ -349,7 +348,7 @@ fn child_run(slave_fd: Int, master_fd: Int, err_fd: Int, read_end: Int, req: pty
     //    this list away and inherit the parent's instead.
     var failed = 0
     unsafe_discharge [ffi]
-        failed = c_execvpe(lookup_name(req.argv[0]), argv, envp)
+        failed = c_execvpe(program, argv, envp)
     let _ = failed
     // Nothing below runs: a returning `execvpe` is a refusal, and its
     // errno is the answer the parent is waiting for.
@@ -361,9 +360,6 @@ fn child_run(slave_fd: Int, master_fd: Int, err_fd: Int, read_end: Int, req: pty
 // The two descriptors come back through an allocation because `pipe2`
 // fills an `int[2]`; it is freed as soon as they have been read out,
 // on both paths.
-// cov: skip — `pipe2` refuses for a full descriptor table and for a
-// kernel out of memory, and a suite cannot put the machine in either
-// state without wrecking the run it is measuring.
 fn make_pipe() -> Result<Int, ptymodel.PtyError> [io]
     let fds = ptr.alloc(8)
     var rc = 0
@@ -418,11 +414,6 @@ fn reap_now(pid: Int) [io]
 // errno is what makes that diagnosable.  A master that fails either is
 // closed on the way out: the caller gets an error and not a descriptor
 // it cannot do anything with.
-// cov: skip — the three refusals in this function are the calls that
-// do not fail on a machine with `/dev/pts` mounted: `posix_openpt`,
-// `grantpt` and `unlockpt`.  The container those arms are written
-// for is the one this suite cannot be run in, so they are the shape
-// of the refusal rather than a state to reach.
 fn open_master() -> Result<Int, ptymodel.PtyError> [io]
     var m = -1
     unsafe_discharge [ffi]
@@ -432,12 +423,18 @@ fn open_master() -> Result<Int, ptymodel.PtyError> [io]
     var rc = 0
     unsafe_discharge [ffi]
         rc = c_grantpt(m)
+    // cov: skip — `grantpt` refuses a descriptor that is not a master, and
+    // this one was made by the call above; it also refuses where `/dev/pts`
+    // is not mounted, and then `posix_openpt` has refused already.  It
+    // opens no descriptor, so a full table does not reach it.
     if rc != 0
         let failure = errno_now()
         close_fd(m)
         return Err(ptymodel.PtyOpenFailed(failure))
     unsafe_discharge [ffi]
         rc = c_unlockpt(m)
+    // cov: skip — `unlockpt` refuses a descriptor that is not a master, as
+    // `grantpt` does above, and has no other way to fail.
     if rc != 0
         let failure = errno_now()
         close_fd(m)
@@ -449,14 +446,12 @@ fn open_master() -> Result<Int, ptymodel.PtyError> [io]
 // An ordinary `open` on `/dev/pts/N` rather than an `openpty`-style
 // call, which is why the pair carries the name at all.  A refusal here
 // leaves the master to the caller, and `open_pair` closes it.
-// cov: skip — both refusals belong to the mount: `ptsname` answers
-// nothing for a master that could not be made, and the `open` of the
-// slave's name fails where `/dev/pts` is not there, and this machine
-// has it.
 fn open_slave(master: Int) -> Result<ptymodel.PtySlave, ptymodel.PtyError> [io]
     var name_at = 0
     unsafe_discharge [ffi]
         name_at = c_ptsname(master)
+    // cov: skip — `ptsname` answers nothing for a descriptor that is not a
+    // master, and `open_pair` calls this with the master it has just made.
     if name_at == 0
         return Err(ptymodel.PtyOpenFailed(errno_now()))
     let name = ptr.read_str(name_at)
@@ -513,11 +508,6 @@ fn put_var(vars: [ptymodel.PtyEnvVar], name: Str, value: Str) -> [ptymodel.PtyEn
 // Split out of `spawn_on` because the statement after the child's
 // branch is reached by the parent alone: `child_run` leaves through
 // the exec or through `_exit`, and never returns here.
-// cov: skip — the two refusals here are the pipe and the fork: a
-// `pipe2` that needs a descriptor the table has not got, and a
-// `fork` that a machine out of processes refuses.  The suite's own
-// children are the proof that neither happened.  The child's branch
-// below has a marker of its own.
 fn spawn_forked(pair: ptymodel.PtyPair, req: ptymodel.PtySpawn, argv: Int,
                 envp: Int) -> Result<ptymodel.PtySession, ptymodel.PtyError> [io]
     match make_pipe()
@@ -529,25 +519,26 @@ fn spawn_forked(pair: ptymodel.PtyPair, req: ptymodel.PtySpawn, argv: Int,
             let write_end = ptr.read_i32(fds + 4)
             ptr.free(fds)
 
+            // The name the exec looks up, worked out here: the child
+            // does nothing it can do before the fork.
+            let program = lookup_name(req.argv[0])
+
             var pid = 0
             unsafe_discharge [ffi]
                 pid = c_fork()
 
             if pid == 0
+                // The child.  Nothing after this line runs there.
                 // cov: skip — the child's first instruction after
                 // the fork; see the marker on `child_run`.
-                // The child.  Nothing after this line runs there.
                 child_run(pair.slave.fd, pair.master.fd, write_end,
-                          read_end, req, argv, envp)
+                          read_end, req, program, argv, envp)
 
             // The parent's write end goes at once, so that the read
             // below answers zero exactly when the child's copy is
             // closed — by a successful exec, or by `_exit`.
             close_fd(write_end)
 
-            // cov: skip — `fork` failing is not arrangeable from a test: it
-            // needs the process table exhausted, which a suite must not do
-            // to the machine it shares
             if pid < 0
                 let failure = errno_now()
                 close_fd(read_end)
@@ -589,11 +580,6 @@ fn spawn_forked(pair: ptymodel.PtyPair, req: ptymodel.PtySpawn, argv: Int,
 // fn open() -> Result<PtyPair, PtyError> [io]
 //     ptyopen.open_pair(tiosize.win_size(24, 80))
 // ```
-// cov: skip — every refusal in this function is one of the calls it
-// makes refusing: `open_master`, `open_slave` and the `resize` that
-// sets the size before anything runs, each of them marked where it
-// is made.  Half a pair has to be given up somewhere, and this is
-// where.
 pub fn open_pair(size: tiosize.TioWinSize) -> Result<ptymodel.PtyPair, ptymodel.PtyError> [io]
     let m = open_master()!
     match open_slave(m)
@@ -611,6 +597,9 @@ pub fn open_pair(size: tiosize.TioWinSize) -> Result<ptymodel.PtyPair, ptymodel.
             // a pair and everything started on it agree about
             // the geometry from the first frame.
             match ptyio.resize(pair.master, size)
+                // cov: skip — `resize` refuses a descriptor that is not a
+                // terminal, and this master was made a moment ago by the
+                // call above; see the markers in ptyio.resize.
                 Some(e) =>
                     let _ = tear_down(pair)
                     Err(e)

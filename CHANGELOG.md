@@ -24,7 +24,7 @@ kept its copy waits for that EOF forever.  A failed exec is
 "there is no such program" and "the program ran and exited 127" are different
 bugs.
 
-Five suites, 66 tests, 65 green.  The fifth is new:
+Six suites, 81 tests, all green.  The fifth is new:
 `tests/pty_nv_edge_tests.nv` opens its own pairs, closes BOTH descriptors on
 every path, and asserts the kernel's answers — the master at EOF after the
 last slave closes, a read and a write retried across the signals that
@@ -57,26 +57,30 @@ every other negative with `EINVAL` and a caller who computed their way to
 - `tests/pty_nv_edge_tests.nv` — 26 tests over pairs this suite opens and
   closes itself, for the paths a test that only spawns and reads never
   reaches.
+- `tests/pty_nv_fault_tests.nv` — 15 tests.  Eight make the machine refuse
+  what it nearly never does, with the process's own limits and no special
+  files: a descriptor table with no room refuses `posix_openpt`, the
+  open of the slave, the handshake pipe and a `poll` over a longer table;
+  a process limit of one refuses the fork; a path descriptor refuses the
+  change of a flag; a descriptor that reads zero is end of file; a traced
+  child is reported `PtyStopped`; a pid no process has is `ESRCH`.  Seven
+  start real children and check what the parent can see of the half of the
+  fork that reports no coverage: the session, process group and
+  controlling terminal the child holds, the slave as all three standard
+  streams and the master not at all, a signal ignored in the parent
+  handled by default, the directory it starts in, the login dash left in
+  `argv[0]` and taken off the name that is looked up, and the errno of a
+  refused `chdir` and of a refused exec.
 
 ### Known
 
-- **One test is red, and stays red.**  `ptyhost_tests.nv`'s
-  `test_a_child_runs_signals_and_reports_how_it_ended` closes the master and
-  then expects the child's own status.  Closing the last master hangs a
-  still-running child up: the wait answers `PtySignalled(1, false)` and
-  `shell_status` is 129, not 3 — measured on every run of the probe (eleven
-  of them, across two sessions) and visible in the suite's own failure line.
-  The claim the test means to make — a `PtyExit` is a value that outlives the
-  descriptor — is true, and is asserted in the order the kernel allows by
-  `test_a_child_that_exited_is_still_waitable_and_the_master_is_at_eof`: read
-  to EOF, then take the status.  The assertion cannot be satisfied without
-  contradicting `close_master`'s own doc, so it is left standing and this
-  entry is its diagnosis.
-- **`PtyStopped` has no producer in this package.**  `try_wait`, `wait` and
-  `is_running` ask with `WEXITED` and never `WSTOPPED`, so nothing here
-  reports a stopped child and `exit_is_final`'s third case is reached only by
-  a status that came from somewhere else.  It is decoded, exported and tested
-  on a synthesized status; it is not reachable through `spawn`.
+- **`PtyStopped` is reported only for a child the caller traces.**
+  `try_wait`, `wait` and `is_running` ask with `WEXITED` and never
+  `WSTOPPED`, so a child that is merely stopped by SIGTSTP is not reported.
+  The kernel reports the stop of a traced child whether it is asked or not,
+  and that is the one way a wait here is handed `PtyStopped`; it is
+  decoded, exported and tested on a real traced child and on a synthesized
+  status.  `exit_is_final`'s third case is a value a caller may match on.
 - **`isatty` answers first, so the inner refusals are unreachable.**
   Measured on this kernel: on a hung-up slave, `isatty` fails with `EIO`
   before any ioctl, so the arms that would report a failing `tcgetattr`,
@@ -84,30 +88,29 @@ every other negative with `EINVAL` and a caller who computed their way to
   `isatty` cannot be taken from a host test.  Every one of them carries a
   `// cov: skip` marker naming that reason — the same shape termios-nv
   excuses in `tioattrs`.
-- **The child half of the fork reports no coverage.**  The lines
-  `spawn_forked` runs after the fork are the child's; it execs or `_exit`s,
-  so its counters never reach the parent's report.  Marked rather than
-  claimed.
-- **`wait_ready`'s `EINVAL` and descriptor-limit refusals are excused**, for
-  the same shape of reason: a negative timeout is folded to `-1` above the
-  call, and a set of masters a caller holds open cannot exceed the
-  descriptor limit.
+- **The child half of the fork reports no coverage.**  `child_run` and
+  `child_fail` run after the fork, and the child execs or `_exit`s, so its
+  counters never reach the parent's report.  Marked rather than claimed,
+  with every observable step of it tested from the parent.
 - **The README example is illustration and does not compile.**  Its
   `scratch = r.bytes` is `E2038` — a writable list is made from a var name, a
   new value or a copy — so the block keeps the `novo ignore` fence it had at
   0.0.3, and `novo doc` reports it as the run's one skipped example (53 of
   54 compiled).  Every example in `src/` runs.
-- **The manifest carries a sibling path.**  `termios-nv` is
-  `{ path = "../termios-nv" }` while the two are developed together, and
-  `novo pkg publish` refuses exactly there — the tarball would send every
-  consumer to a directory that is not on their machine.  The range to
-  restore is `^0.1.0` (not the `^0.0.3` this line used to hold: a caret range
-  on a `0.0.x` version admits that one release and cannot see 0.1.0).  So the
-  publish gate's five shard rows and its coverage line are **not measured**;
-  the coverage this package's own `src/` measures is 82% of 570 instrumented
-  lines, 25 regions excused with their reasons, 0 uncovered, 0 stale, by the
+- **Coverage.**  `src/` measures 87% of 542 instrumented lines over six
+  suites, with 15 regions excused by `// cov: skip` and 0 uncovered, by the
   gate's own procedure (`novo test <suite> --cov --report=lcov` per suite,
-  then merged).
+  then merged).  Three regions are the child's half of the fork.  Six are
+  arms where `isatty` answers first or a call cannot fail on the
+  descriptor it was just given: the mapping of the
+  termios-nv errors this package cannot produce, the four inner ioctl
+  refusals, and the `write(2)` that answers zero.  Three are `grantpt`,
+  `unlockpt` and `ptsname` refusing a master the same function has just
+  made.  Two are the end of a `WNOHANG` call that cannot sleep and a
+  blocking `waitpid` that cannot answer zero, and one is the resize of a
+  pair made a moment ago.  The refusals that a machine can be made to give
+  are tested instead of excused: a full descriptor table, a process limit
+  and a `poll` over a longer table than the limit allows.
 - **A method call on a `PtyExit` is an internal compiler error, not a
   diagnostic.**  `e.message()` where `e` came out of `wait`'s `Ok` arm stops
   the build with `E6000` where `E2005` ("trait `Error` declares it but

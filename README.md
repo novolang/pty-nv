@@ -301,6 +301,7 @@ novo test --isolate tests/ptyopen_tests.nv    # 10 tests: the spawn request
 novo test --isolate tests/ptypoll_tests.nv    #  9 tests: the set and the readiness answer
 novo test --isolate tests/ptyhost_tests.nv    # 14 tests: the pair, the child and the signals
 novo test --isolate tests/pty_nv_edge_tests.nv # 26 tests: the edges above, over pairs this suite opens and closes itself
+novo test --isolate tests/pty_nv_fault_tests.nv # 15 tests: the refusals of a full table, and what the parent sees of the child
 ```
 
 The behaviour asserted comes from POSIX for `posix_openpt` and
@@ -319,6 +320,21 @@ that the argument list is not re-split, that `$TERM` is set by the
 spawner, and that a login shell's first argument carries a leading
 dash. `ptyhost_tests.nv` is the half that opens a pair and starts a
 child.
+
+`pty_nv_fault_tests.nv` makes the machine refuse what it nearly never
+does. A descriptor limit with no room left refuses `posix_openpt`, the
+open of the slave, the handshake pipe and a `poll` over a longer table;
+a process limit of one refuses the fork; a path descriptor refuses the
+change of a flag; and a child that asks to be traced is reported as
+stopped. Every one of these also checks that the refusal leaves no
+descriptor open. The child's half of a fork runs in another process and
+reports no coverage, so the same suite starts real children and checks
+what the parent can see of each step: the session and process group the
+child leads, the terminal it holds, the three standard streams it has
+and the master it does not, a signal ignored in the parent handled by
+default in the child, the directory it starts in, and the errno of an
+exec or a `chdir` that was refused. The suite declares the libc calls it
+needs as `@ffi` itself, beside the ones the package's own modules declare.
 
 ## Licence
 

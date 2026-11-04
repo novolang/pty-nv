@@ -197,12 +197,12 @@ pub fn read(m: ptymodel.PtyMaster, out: [u8],
             read_count: got,
             at_eof: false,
             would_block: false })
-    // cov: skip — a pty master answers `EIO` at the end of the child
-    // and not zero, which is the arm below; the zero is the shape
-    // `read(2)` has for a pipe, and nothing here reads one.
     else if got == 0
-        // A master that answered zero: the child's last copy of the
-        // slave is gone and there is nothing left to read.
+        // A descriptor that answered zero.  A pty master answers `EIO`
+        // at the end of its child, which is the arm below; the zero is
+        // the shape `read(2)` has for a pipe or a file, and a caller
+        // who hands in one of those is told the same thing: there is
+        // nothing left to read.
         Ok(PtyRead {
             bytes: out, read_count: 0, at_eof: true, would_block: false })
     else if failure == eagain
@@ -306,10 +306,12 @@ pub fn write_all(m: ptymodel.PtyMaster, data: [u8]) -> Result<Int, ptymodel.PtyE
                 block_until_writable(m.fd)
             else
                 return Err(ptymodel.PtyWriteFailed(failure))
-        // cov: skip — a positive count that goes nowhere is a descriptor
-        // that will never take bytes, and a master is not one: the
-        // refusal is here for the shape of `write(2)` rather than for a
-        // state a caller of this package reaches.
+        // cov: skip — `write(2)` answers zero for a positive count on no
+        // descriptor a suite can name: a pty master, a pipe, a socket and a
+        // file each take at least a byte, wait, or refuse with an errno, and
+        // a full disk or a size limit is the errno `ENOSPC` or `EFBIG`.  The
+        // arm is here for the shape of the call, so that a loop can never
+        // spin on an answer of zero.
         else
             // Zero bytes written with a positive count left: only a
             // descriptor that will never take them answers that, and
@@ -352,9 +354,9 @@ pub fn set_nonblocking(m: ptymodel.PtyMaster, on: Bool) -> ?ptymodel.PtyError [i
     if rc == 0
         None
     else
-        // cov: skip — `F_SETFL` refuses only for a descriptor that
-        // stopped being open between the two calls, and nothing
-        // between them closes one.
+        // `F_SETFL` refuses a descriptor that stopped being open between
+        // the two calls, and one opened `O_PATH`, which `F_GETFL` reads
+        // and nothing sets.
         Some(ptymodel.PtyNotAPty(m.fd))
 
 // Whether the master is non-blocking.

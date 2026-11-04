@@ -1,0 +1,552 @@
+// pty_nv_fault_tests.nv — the refusals a machine can be made to give,
+// and what the parent sees of the child's half of a fork.
+//
+// The package's calls into the kernel are ordinary calls that nearly
+// always succeed, and the arms that report their refusal are written for
+// a machine in a state a suite does not usually find itself in.  Every
+// state used here is the process's own and is lifted before the next
+// assertion:
+//
+//   RLIMIT_NOFILE   a descriptor table with room for N descriptors, so
+//                   that the call which wants the (N+1)th is refused
+//                   with `EMFILE`: `posix_openpt`, the open of the
+//                   slave's name, `pipe2`, and a `poll` over more
+//                   descriptors than the limit.
+//   RLIMIT_NPROC    a limit of one process, so that `fork` is refused
+//                   with `EAGAIN`.  The limit is this process's and the
+//                   check is against the user's process count, so no
+//                   other process notices.
+//   an O_PATH fd    a descriptor `fcntl` may read the flags of and may
+//                   not set them on.
+//   a traced child  a process this suite forks and `PTRACE_TRACEME`s,
+//                   which `waitpid` reports as STOPPED at its exec
+//                   without `WUNTRACED`: the one way a wait that asks
+//                   for exits only is handed the stopped shape.
+//
+// The child half of `spawn` (`child_run`, `child_fail`) runs in another
+// process whose counters never reach this one's report, so the second
+// half of the suite runs real children and asserts what the parent can
+// see of each step: the session it leads, the terminal it holds, the
+// descriptors it does not, the signals it handles by default, the
+// directory it starts in, and the errno it reports when it cannot start.
+//
+// The libc calls are declared here and not in `src/`'s test-only
+// concerns: the package's modules hold the declarations they need and a
+// test's own are its own.  Every test closes the descriptors it opened
+// and reaps the children it started.
+
+use ptychild
+use ptyio
+use ptymodel
+use ptyopen
+use ptypoll
+use std.list
+use std.ptr
+use std.str
+use std.test
+use tiosize
+
+@ffi(library = "c", symbol = "getrlimit")
+fn c_getrlimit(resource: i32, limit: Int) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "setrlimit")
+fn c_setrlimit(resource: i32, limit: Int) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "signal")
+fn c_signal(sig: i32, handler: Int) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "fcntl")
+fn c_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "open")
+fn c_open(path: Str, flags: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "close")
+fn c_close(fd: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "fork")
+fn c_fork() -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "ptrace")
+fn c_ptrace(request: i32, pid: i32, addr: Int, data: Int) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "execvp")
+fn c_execvp(file: Str, argv: Int) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "strdup")
+fn c_strdup(s: Str) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "kill")
+fn c_kill(pid: i32, sig: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "_exit")
+fn c_underscore_exit(code: i32) -> i32 [io, ffi]
+
+// `RLIMIT_NPROC` and `RLIMIT_NOFILE`, as Linux numbers them.
+let rlimit_nproc  = 6
+let rlimit_nofile = 7
+
+// `O_RDONLY` and `O_PATH`, and the errnos the refusals come back as.
+let o_rdonly = 0
+let o_path   = 2097152
+let eagain   = 11
+let emfile   = 24
+let einval   = 22
+let esrch    = 3
+
+// A resource's soft limit set to `soft`, the hard limit left alone;
+// the answer is the soft limit it was.
+fn limit_set(resource: Int, soft: Int) -> Int [io]
+    let slot = ptr.alloc(16)
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_getrlimit(resource as i32, slot)
+    let old = ptr.read_word(slot)
+    ptr.write_word(slot, soft)
+    unsafe_discharge [ffi]
+        rc = c_setrlimit(resource as i32, slot)
+    ptr.free(slot)
+    let _ = rc
+    old
+
+// A descriptor opened for reading on a path, or -1.
+fn open_fd(path: Str, flags: Int) -> Int [io]
+    var fd = -1
+    unsafe_discharge [ffi]
+        fd = c_open(path, flags as i32) as Int
+    fd
+
+fn close_fd(fd: Int) [io]
+    var rc = 0
+    unsafe_discharge [ffi]
+        rc = c_close(fd as i32)
+    let _ = rc
+
+// The number the next descriptor this process opens will get: the
+// lowest one that is free.
+fn next_fd() -> Int [io]
+    let fd = open_fd("/dev/null", o_rdonly)
+    close_fd(fd)
+    fd
+
+// The soft limit under which this process can open exactly `room` more
+// descriptors.  The descriptors it holds are not a run from zero (the
+// runner keeps some of its own), so the free numbers are found one by
+// one: a descriptor is handed the lowest free number, and a limit at the
+// `room`-th free number (counting from zero) admits the free numbers
+// below it, which are `room` of them, and refuses the next.
+fn limit_for_room(room: Int) -> Int [io]
+    var free_seen = 0
+    var fd = 0
+    var line = 0
+    while free_seen <= room and fd < 4096
+        var rc = 0
+        unsafe_discharge [ffi]
+            rc = c_fcntl(fd as i32, 1, 0)
+        if rc < 0
+            if free_seen == room
+                line = fd
+            free_seen = free_seen + 1
+        fd = fd + 1
+    line
+
+// The refusal in a spawn or a pair, as the errno it carries, or -1 for
+// an answer that is not one of the three that name an errno.
+fn errno_of(e: PtyError) -> Int
+    match e
+        PtyOpenFailed(errno)  => errno
+        PtySpawnFailed(errno) => errno
+        PtyWaitFailed(errno)  => errno
+        _                     => 0 - 1
+
+// Every byte the master gives until the child's end of file, as text.
+fn drain(m: PtyMaster) -> Str [io]
+    var text = ""
+    var more = true
+    while more
+        match ptyio.read(m, [], 4096)
+            Err(_) =>
+                more = false
+            Ok(r)  =>
+                for b in r.bytes
+                    text = text + str.from_byte(b as Int)
+                if r.at_eof
+                    more = false
+    text
+
+// What a child printed, and how it ended, for a request, or nothing
+// when the machine has no pty to give.
+fn run(req: PtySpawn) -> ?Str [io]
+    match ptyopen.spawn(req)
+        Err(_) => None
+        Ok(s)  =>
+            let text = drain(s.master)
+            let _ = ptychild.wait(s.child)
+            ptyio.close_master(s.master)
+            Some(text)
+
+// ── A descriptor table, a process table, a pair the kernel refuses ──
+
+@test
+fn test_a_pair_the_descriptor_table_has_no_room_for_is_refused_and_leaves_nothing_open() [io]
+    let first = next_fd()
+
+    // No room for the master: `posix_openpt` is the call refused.
+    let old = limit_set(rlimit_nofile, limit_for_room(0))
+    let none = ptyopen.open_pair(tiosize.win_size(24, 80))
+    let _ = limit_set(rlimit_nofile, old)
+    match none
+        Ok(p)  =>
+            ptyio.close_slave(p.slave)
+            ptyio.close_master(p.master)
+            test.case("a table with no free slot opens no pair")
+            test.assert(false)
+        Err(e) =>
+            test.case("the refusal is the kernel's, named, and it is the master's open")
+            test.assert_eq(e, PtyOpenFailed(emfile))
+    test.case("and nothing was left open")
+    test.assert_eq(next_fd(), first)
+
+    // Room for the master and not for the slave: the open of the
+    // slave's name is the call refused, and the master goes with it.
+    let old2 = limit_set(rlimit_nofile, limit_for_room(1))
+    let half = ptyopen.open_pair(tiosize.win_size(24, 80))
+    let _ = limit_set(rlimit_nofile, old2)
+    match half
+        Ok(p)  =>
+            ptyio.close_slave(p.slave)
+            ptyio.close_master(p.master)
+            test.case("half a pair is not a pair")
+            test.assert(false)
+        Err(e) =>
+            test.case("the slave's open is refused with the same errno")
+            test.assert_eq(e, PtyOpenFailed(emfile))
+    test.case("and the master that was opened for it is closed again")
+    test.assert_eq(next_fd(), first)
+
+@test
+fn test_a_spawn_that_cannot_make_its_handshake_pipe_gives_the_pair_back() [io]
+    let first = next_fd()
+    // Room for the pair and for nothing after it: the pipe the exec
+    // reports through needs two descriptors and gets none.
+    let old = limit_set(rlimit_nofile, limit_for_room(2))
+    let spawned = ptyopen.spawn(ptyopen.spawn_request(["/bin/true"]))
+    let _ = limit_set(rlimit_nofile, old)
+    match spawned
+        Ok(s)  =>
+            let _ = ptychild.wait(s.child)
+            ptyio.close_master(s.master)
+            test.case("a table with no room for the pipe starts no child")
+            test.assert(false)
+        Err(e) =>
+            test.case("the pipe's refusal is a spawn failure carrying the errno")
+            test.assert_eq(e, PtySpawnFailed(emfile))
+    test.case("and the pair that was handed over is closed again")
+    test.assert_eq(next_fd(), first)
+
+@test
+fn test_a_spawn_the_machine_cannot_fork_for_is_refused_and_leaves_nothing_open() [io]
+    let first = next_fd()
+    let old = limit_set(rlimit_nproc, 1)
+    let spawned = ptyopen.spawn(ptyopen.spawn_request(["/bin/true"]))
+    let _ = limit_set(rlimit_nproc, old)
+    match spawned
+        Ok(s)  =>
+            let _ = ptychild.wait(s.child)
+            ptyio.close_master(s.master)
+            test.case("a process limit of one lets no child be forked")
+            test.assert(false)
+        Err(e) =>
+            test.case("the fork's refusal is a spawn failure carrying EAGAIN")
+            test.assert_eq(e, PtySpawnFailed(eagain))
+    test.case("and the pair, and both ends of the handshake pipe, are closed again")
+    test.assert_eq(next_fd(), first)
+
+@test
+fn test_a_wait_over_more_descriptors_than_the_limit_allows_is_refused_by_poll() [io]
+    // `poll` refuses a table longer than the descriptor limit with
+    // `EINVAL`.  The masters in the set are descriptor 0 over and over:
+    // the table is what is under test and not what is in it.
+    let members = list.map(0..8, _ => PtyMaster { fd: 0 })
+    let old = limit_set(rlimit_nofile, 4)
+    let waited = ptypoll.wait_ready(ptypoll.poll_set(members), 0)
+    let _ = limit_set(rlimit_nofile, old)
+    match waited
+        Ok(_)  =>
+            test.case("a table of eight under a limit of four is refused")
+            test.assert(false)
+        Err(e) =>
+            test.case("the refusal is the kernel's EINVAL, named")
+            test.assert_eq(e, PtyWaitFailed(einval))
+
+// ── A descriptor that is not what the package expects ───────────────
+
+@test
+fn test_a_descriptor_that_answers_zero_to_a_read_is_end_of_file() [io]
+    // A pty master reports the end of its child with `EIO`; a pipe or a
+    // file reports it with a zero-length read.  The package reads both
+    // as the end, and a caller who hands it a descriptor that is not a
+    // master hears the same.
+    let fd = open_fd("/dev/null", o_rdonly)
+    match ptyio.read(PtyMaster { fd: fd }, [], 64)
+        Err(_) =>
+            test.case("a zero-length read is not a refusal")
+            test.assert(false)
+        Ok(r)  =>
+            test.case("it is the end of file")
+            test.assert(r.at_eof)
+            test.case("with nothing read and nothing to wait for")
+            test.assert_eq(r.read_count, 0)
+            test.assert(not r.would_block)
+    close_fd(fd)
+
+@test
+fn test_a_descriptor_whose_flags_cannot_be_set_is_not_a_pty() [io]
+    // An `O_PATH` descriptor answers `F_GETFL` and refuses `F_SETFL`,
+    // so the refusal comes after the read of the flags that told the
+    // package the descriptor was open.
+    let fd = open_fd("/dev/null", o_path)
+    test.case("the descriptor is open")
+    test.assert(fd >= 0)
+    match ptyio.set_nonblocking(PtyMaster { fd: fd }, true)
+        None    =>
+            test.case("the flags of a path descriptor cannot be set")
+            test.assert(false)
+        Some(e) =>
+            test.case("the refusal names the descriptor")
+            test.assert_eq(e, PtyNotAPty(fd))
+    close_fd(fd)
+
+// ── A wait that is handed the stopped shape ─────────────────────────
+
+// A child of this process that stops at its exec: it asks to be traced
+// and then execs `program`, and the kernel stops it there with SIGTRAP.
+// The answer is its pid, or -1 when the fork is refused.
+fn traced_child(program: Str) -> Int [io]
+    let argv = ptr.alloc(16)
+    ptr.write_word(argv, 0)
+    ptr.write_word(argv + 8, 0)
+    unsafe_discharge [ffi]
+        ptr.write_word(argv, c_strdup(program))
+    var pid = -1
+    unsafe_discharge [ffi]
+        pid = c_fork() as Int
+    if pid == 0
+        unsafe_discharge [ffi]
+            let _ = c_ptrace(0, 0, 0, 0)
+            let _ = c_execvp(program, argv)
+            let _ = c_underscore_exit(127)
+    pid
+
+@test
+fn test_a_traced_child_that_stops_is_reported_as_stopped_and_not_as_an_exit() [io]
+    // The package asks `waitpid` for exits and never for stops, so a
+    // stop is reported only for a child the caller traces: the kernel
+    // reports a traced child's stop whether it was asked for or not.
+    let pid = traced_child("/bin/true")
+    test.case("the child was forked")
+    test.assert(pid > 0)
+    let child = PtyChild { pid: pid, pgid: pid }
+    match ptychild.wait(child)
+        Err(_)      =>
+            test.case("a stop is an answer")
+            test.assert(false)
+        Ok(stopped) =>
+            test.case("the exec's SIGTRAP stops the child, and the stop is a value")
+            test.assert_eq(stopped, PtyStopped(5))
+            test.case("and a stopped child is not the end of one")
+            test.assert(not ptymodel.exit_is_final(stopped))
+    // The child is still there, stopped; killing it ends the trace.
+    test.assert_none(ptychild.signal(child, ptymodel.PTY_SIGKILL))
+    match ptychild.wait(child)
+        Err(_)   =>
+            test.case("the killed child is reaped")
+            test.assert(false)
+        Ok(done) =>
+            test.case("and it ended by the signal that killed it")
+            test.assert_eq(done, PtySignalled(9, false))
+
+@test
+fn test_a_wait_for_a_pid_no_process_can_have_is_refused_by_the_kernel() [io]
+    // `waitpid` answers `ECHILD` for a pid that is not this process's
+    // child, which the package names; the one pid the kernel refuses
+    // with another errno is the smallest int, which `-pid` cannot
+    // express.
+    let nobody = PtyChild { pid: 0 - 2147483648, pgid: 0 - 2147483648 }
+    match ptychild.wait(nobody)
+        Ok(_)  =>
+            test.case("no such process has an exit")
+            test.assert(false)
+        Err(e) =>
+            test.case("the kernel's refusal is carried, not folded into the child being gone")
+            test.assert_eq(e, PtyWaitFailed(esrch))
+    match ptychild.try_wait(nobody)
+        Ok(_)  =>
+            test.case("a poll of it is refused the same way")
+            test.assert(false)
+        Err(e) =>
+            test.case("with the same errno")
+            test.assert_eq(e, PtyWaitFailed(esrch))
+
+// ── What the parent sees of the child's half of a fork ──────────────
+
+// The text between two markers a child prints, the markers not
+// included; the empty text when either is missing.
+fn between(text: Str, open: Str, close: Str) -> Str
+    let parts = str.split(text, open)
+    if list.len(parts) < 2
+        return ""
+    let rest = parts[1]
+    let ends = str.split(rest, close)
+    if list.len(ends) < 2
+        return ""
+    ends[0]
+
+// The fields of `/proc/<pid>/stat` after the program's name, which is
+// in parentheses and may hold anything: state, ppid, pgrp, session,
+// tty_nr, tpgid.
+fn stat_fields(line: Str) -> [Str]
+    let after = str.split(line, ") ")
+    if list.len(after) < 2
+        return []
+    str.split(after[list.len(after) - 1], " ")
+
+fn int_at(fields: [Str], i: Int) -> Int
+    str.to_int(list.get(fields, i, "")) ?? 0 - 1
+
+@test
+fn test_a_child_leads_a_session_of_its_own_and_holds_the_slave_as_its_terminal() [io]
+    // `setsid` and `TIOCSCTTY`, seen from outside: the child's session
+    // and process group are its own pid, the pty is its controlling
+    // terminal, and the terminal's foreground group is the child's.
+    let program = "echo BEGIN; cat /proc/self/stat; echo END"
+    match ptyopen.spawn(ptyopen.spawn_request(["/bin/sh", "-c", program]))
+        Err(_) => test.case("no pty available here")
+        Ok(s)  =>
+            let text = drain(s.master)
+            let _ = ptychild.wait(s.child)
+            ptyio.close_master(s.master)
+            let fields = stat_fields(str.trim(between(text, "BEGIN", "END")))
+            test.case("the child printed its own stat")
+            test.assert(list.len(fields) > 6)
+            test.case("it leads a process group of its own pid")
+            test.assert_eq(int_at(fields, 2), s.child.pid)
+            test.case("in a session of its own pid")
+            test.assert_eq(int_at(fields, 3), s.child.pid)
+            test.case("with a controlling terminal")
+            test.assert(int_at(fields, 4) > 0)
+            test.case("whose foreground group is the child's")
+            test.assert_eq(int_at(fields, 5), s.child.pid)
+
+@test
+fn test_a_child_has_the_slave_for_all_three_standard_streams_and_nothing_else_of_the_pair() [io]
+    let program = "[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo ttys; ls -l /proc/self/fd | grep -c ptmx"
+    match run(ptyopen.spawn_request(["/bin/sh", "-c", program]))
+        None       => test.case("no pty available here")
+        Some(text) =>
+            test.case("standard input, output and error are the terminal")
+            test.assert(str.starts_with(text, "ttys"))
+            test.case("and the master is not open in the child")
+            test.assert(str.contains(text, "\n0"))
+
+// The value of one hex digit, or -1.
+fn hex_digit(d: Str) -> Int
+    let digits = "0123456789abcdef"
+    var found = 0 - 1
+    for i in 0..16
+        if str.slice(digits, i, i + 1) == d
+            found = i
+    found
+
+fn sig_ignored(status: Str) -> Int
+    // The `SigIgn` mask of a `/proc/<pid>/status`, as the low digit of
+    // its hex: bit 0 is SIGHUP.
+    let lines = str.split(status, "\n")
+    var low = 0 - 1
+    for line in lines
+        if str.starts_with(line, "SigIgn:")
+            let hex = str.trim(str.slice(line, 7, str.len(line)))
+            let last = str.slice(hex, str.len(hex) - 1, str.len(hex))
+            low = hex_digit(last)
+    low
+
+@test
+fn test_a_signal_the_parent_ignores_is_handled_by_default_in_the_child() [io, fs]
+    // A disposition of "ignore" survives `fork` and `exec`, so a parent
+    // that ignored SIGHUP would hand every pane a shell that ignores it
+    // too, and the pane would never close.  The child puts every
+    // disposition back before the exec.
+    unsafe_discharge [ffi]
+        let _ = c_signal(1, 1)
+    test.case("the parent ignores SIGHUP, so the mask below proves something")
+    test.assert_eq(sig_ignored(fs.read("/proc/self/status") ?? "") % 2, 1)
+    let program = "echo BEGIN; grep SigIgn /proc/self/status; echo END"
+    let reply = run(ptyopen.spawn_request(["/bin/sh", "-c", program]))
+    unsafe_discharge [ffi]
+        let _ = c_signal(1, 0)
+    match reply
+        None       => test.case("no pty available here")
+        Some(text) =>
+            test.case("the child printed its mask of ignored signals")
+            let mask = between(text, "BEGIN", "END")
+            test.assert(str.contains(mask, "SigIgn"))
+            test.case("SIGHUP, which the parent ignored, is not in it")
+            test.assert_eq(sig_ignored(mask) % 2, 0)
+
+@test
+fn test_a_child_starts_in_the_directory_the_request_names() [io]
+    let req = ptyopen.with_cwd(ptyopen.spawn_request(["/bin/pwd"]), "/usr")
+    match run(req)
+        None       => test.case("no pty available here")
+        Some(text) =>
+            test.case("the working directory is the one asked for")
+            test.assert(str.starts_with(text, "/usr"))
+
+@test
+fn test_a_directory_the_child_cannot_enter_is_a_failed_exec_with_the_errno_of_the_chdir() [io]
+    let req = ptyopen.with_cwd(ptyopen.spawn_request(["/bin/true"]), "/no/such/directory")
+    match ptyopen.spawn(req)
+        Ok(s)  =>
+            let _ = ptychild.wait(s.child)
+            ptyio.close_master(s.master)
+            test.case("a missing directory starts no child")
+            test.assert(false)
+        Err(e) =>
+            test.case("the refusal is reported under the program, with ENOENT")
+            test.assert_eq(e, PtyExecFailed("/bin/true", 2))
+
+@test
+fn test_a_program_the_child_may_not_run_is_a_failed_exec_with_the_errno_of_the_exec() [io, fs]
+    // A regular file that is not executable: the exec is refused with
+    // `EACCES`, which is not the `ENOENT` a missing program gets.
+    let script = "/tmp/pty-nv-not-executable"
+    let _ = fs.delete(script)
+    test.assert_true(fs.write(script, "#!/bin/sh\nexit 0\n"), "the file is written")
+    test.assert_true(fs.set_file_mode(script, 0o644), "and is not executable")
+    match ptyopen.spawn(ptyopen.spawn_request([script]))
+        Ok(s)  =>
+            let _ = ptychild.wait(s.child)
+            ptyio.close_master(s.master)
+            test.case("a file without the execute bit starts no child")
+            test.assert(false)
+        Err(e) =>
+            test.case("the refusal is reported under the path, with EACCES")
+            test.assert_eq(e, PtyExecFailed(script, 13))
+    let _ = fs.delete(script)
+
+@test
+fn test_a_login_dash_stays_in_argv_zero_and_leaves_the_name_the_exec_looks_up() [io]
+    // `-cat` is looked up as `cat` and run with the dash still in
+    // `argv[0]`, which is what a program reads to learn it is a login
+    // program; `cat /proc/self/cmdline` prints exactly that.
+    match run(ptyopen.spawn_request(["-cat", "/proc/self/cmdline"]))
+        None       => test.case("no pty available here")
+        Some(text) =>
+            test.case("the program ran, found on the path without its dash")
+            test.assert(str.starts_with(text, "-cat"))
+    // The dash comes off a path as well, and the path is kept.
+    match run(ptyopen.spawn_request(["-/bin/cat", "/proc/self/cmdline"]))
+        None       => test.case("no pty available here")
+        Some(text) =>
+            test.case("a dash before a path names the path")
+            test.assert(str.starts_with(text, "-/bin/cat"))
