@@ -5,6 +5,12 @@ All notable changes to pty-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-27
+
+### Changed
+
+- The README example says why it drops the exit status that `try_wait` answers: the loop reaps the child and does not need the status.  No signature of the package changed.
+
 ## 0.1.0 — 2026-10-12
 
 The **implementation**.  Every `todo()` in the five modules has a body, and

@@ -95,8 +95,8 @@ fn pump(panes: [PtyMaster], children: [PtyChild], buf: [u8]) -> Result<Int, PtyE
                 let r = ptyio.read(m, scratch, 4096)!
                 scratch = r.bytes
             if ptypoll.is_hungup(ready, i)
-                // Collect the child's exit status, then stop waiting
-                // on a descriptor that is ready forever.
+                // Reap the child and stop waiting on a descriptor that is
+                // ready forever.  The exit status is not needed here.
                 let _ = ptychild.try_wait(kids[i])!
                 set = ptypoll.drop_at(set, i)!
             i = i + 1
