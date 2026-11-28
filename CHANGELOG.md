@@ -10,6 +10,7 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
 ### Changed
 
 - The README example says why it drops the exit status that `try_wait` answers: the loop reaps the child and does not need the status.  No signature of the package changed.
+- The manifest declares `host_only = true`: the package opens pseudoterminals and spawns child processes of the host, so a project at the embedded tier does not hold it.  No signature of the package changed.
 
 ## 0.1.0 — 2026-10-12
 

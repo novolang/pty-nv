@@ -20,6 +20,10 @@ stability   = "experimental"
 # clock, and a wait that blocks does its waiting in the kernel.
 layer       = "host"
 
+# The package opens pseudoterminals and spawns child processes of the
+# host.
+host_only   = true
+
 category    = "terminal"
 
 tags        = ["pty", "pseudoterminal", "forkpty", "terminal", "multiplexer", "subprocess", "sigwinch", "winsize"]
